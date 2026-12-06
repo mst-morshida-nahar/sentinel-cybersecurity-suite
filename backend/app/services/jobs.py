@@ -31,6 +31,8 @@ def enqueue_assessment_job(
     asset: Asset,
     scheduled_for: datetime | None = None,
     idempotency_digest: str | None = None,
+    *,
+    existing_ok: bool = True,
 ) -> AssessmentJob:
     if idempotency_digest is not None and (
         len(idempotency_digest) != 64
@@ -38,7 +40,7 @@ def enqueue_assessment_job(
     ):
         raise ValueError("The idempotency digest must be a lowercase SHA-256 hex value.")
 
-    if idempotency_digest:
+    if existing_ok and idempotency_digest:
         existing = db.scalar(
             select(AssessmentJob).where(AssessmentJob.idempotency_key_hash == idempotency_digest)
         )
@@ -108,6 +110,8 @@ def claim_next_job(
         job.worker_id = None
         job.lease_expires_at = None
         job.heartbeat_at = None
+        if not job.last_error:
+            job.last_error = "Worker lease expired after maximum attempts."
         job.updated_at = current
         db.flush()
         return job

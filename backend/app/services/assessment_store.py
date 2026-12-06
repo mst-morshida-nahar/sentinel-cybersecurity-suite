@@ -1,7 +1,7 @@
-from sqlalchemy import delete, desc, select
+from sqlalchemy import delete, desc, select, update
 from sqlalchemy.orm import Session
 
-from app.models import Assessment, Asset, RemediationTask
+from app.models import Assessment, AssessmentJob, Asset, RemediationTask
 from app.services.audit import record_audit_event
 
 
@@ -40,6 +40,7 @@ def add_assessment_result(
     excess_ids = db.scalars(
         select(Assessment.id)
         .where(
+            Assessment.tenant_id == item.tenant_id,
             Assessment.id != item.id,
             Assessment.id.not_in(select(RemediationTask.assessment_id)),
         )
@@ -47,5 +48,13 @@ def add_assessment_result(
         .offset(max_records - 1)
     ).all()
     if excess_ids:
+        # Explicitly unlink completed job references before deleting pruned
+        # assessments so the composite tenant FK (NO ACTION) cannot fail on
+        # PostgreSQL regardless of constraint-trigger evaluation order.
+        db.execute(
+            update(AssessmentJob)
+            .where(AssessmentJob.assessment_id.in_(excess_ids))
+            .values(assessment_id=None)
+        )
         db.execute(delete(Assessment).where(Assessment.id.in_(excess_ids)))
     return item

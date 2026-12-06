@@ -1,8 +1,10 @@
+import atexit
 import hashlib
 import importlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -16,9 +18,22 @@ os.environ["SENTINEL_CORS_ORIGINS"] = "http://localhost:5173"
 from fastapi.testclient import TestClient
 
 from app.auth import PUBLIC_API_ROUTES, ROUTE_PERMISSIONS, require_api_key
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.main import _persist_assessment, app, settings
 from app.models import ApiCredential, Assessment, AssessmentJob, RemediationTask
+
+_TEST_DB_PATH = Path(os.environ["SENTINEL_DATABASE_URL"].removeprefix("sqlite:///")).resolve()
+
+
+def _cleanup_test_db() -> None:
+    engine.dispose()
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = Path(f"{_TEST_DB_PATH}{suffix}")
+        if candidate.exists():
+            candidate.unlink(missing_ok=True)
+
+
+atexit.register(_cleanup_test_db)
 
 API_HEADERS = {"X-API-Key": "S" * 40}
 
@@ -840,3 +855,329 @@ def test_internal_worker_tick_rejects_a_wrong_secret(client, monkeypatch):
     )
 
     assert response.status_code == 404
+
+
+def test_patch_explicit_null_returns_422_and_blank_strings_rejected(client):
+    created = client.post(
+        "/api/v1/assets",
+        headers=API_HEADERS,
+        json=_asset_payload("nullcheck.example.com"),
+    )
+    assert created.status_code == 201
+    asset_id = created.json()["id"]
+
+    # Explicit null on non-nullable asset fields must return 422, not 500.
+    bad_patch = client.patch(
+        f"/api/v1/assets/{asset_id}",
+        headers=API_HEADERS,
+        json={"name": None},
+    )
+    assert bad_patch.status_code == 422
+
+    # Whitespace-only strings must also be rejected with 422.
+    blank_patch = client.patch(
+        f"/api/v1/assets/{asset_id}",
+        headers=API_HEADERS,
+        json={"owner": "   "},
+    )
+    assert blank_patch.status_code == 422
+
+    # Invalid tags on PATCH must be validated just like POST.
+    bad_tags = client.patch(
+        f"/api/v1/assets/{asset_id}",
+        headers=API_HEADERS,
+        json={"tags": ["   "]},
+    )
+    assert bad_tags.status_code == 422
+
+    # Remediation PATCH rejects non-nullable nulls while keeping due_at=null valid.
+    with SessionLocal() as db:
+        assessment = _persist_assessment(
+            db,
+            {
+                "target": "nullcheck.example.com",
+                "status": "completed",
+                "score": 40,
+                "risk_level": "medium",
+                "findings": [
+                    {
+                        "code": "MISSING_HSTS",
+                        "title": "Missing HSTS",
+                        "severity": "high",
+                        "category": "web-security",
+                        "description": "Missing HSTS",
+                        "recommendation": "Enable HSTS",
+                    }
+                ],
+                "evidence": {},
+                "risk_explanation": {},
+            },
+            asset=db.get(
+                importlib.import_module("app.models").Asset,
+                asset_id,
+            ),
+        )
+        assessment_id = assessment.id
+
+    rem = client.post(
+        "/api/v1/remediations",
+        headers=API_HEADERS,
+        json={
+            "assessment_id": assessment_id,
+            "finding_code": "MISSING_HSTS",
+            "assignee": "SecOps",
+            "due_at": (datetime.now(UTC) + timedelta(days=7)).isoformat(),
+        },
+    )
+    assert rem.status_code == 201
+    rem_id = rem.json()["id"]
+
+    bad_rem = client.patch(
+        f"/api/v1/remediations/{rem_id}",
+        headers=API_HEADERS,
+        json={"notes": None},
+    )
+    assert bad_rem.status_code == 422
+
+    clear_due = client.patch(
+        f"/api/v1/remediations/{rem_id}",
+        headers=API_HEADERS,
+        json={"due_at": None},
+    )
+    assert clear_due.status_code == 200
+    assert clear_due.json()["due_at"] is None
+
+
+def test_cors_headers_attached_to_413_and_expose_headers_configured(client):
+    oversized = client.post(
+        "/api/v1/secrets/scan",
+        headers={
+            **API_HEADERS,
+            "Origin": "http://localhost:5173",
+            "Content-Type": "application/json",
+        },
+        content=b"x" * (settings.max_request_body_bytes + 64),
+    )
+    assert oversized.status_code == 413
+    assert oversized.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    exposed = (oversized.headers.get("access-control-expose-headers") or "").lower()
+    assert "retry-after" in exposed
+    assert "x-request-id" in exposed
+
+
+def test_security_events_severity_filter_applies_before_limit(client):
+    models = importlib.import_module("app.models")
+    audit = importlib.import_module("app.services.audit")
+    with SessionLocal() as db:
+        audit.record_audit_event(
+            db,
+            event_type="security.brute_force_detected",
+            subject="198.51.100.77",
+            result="critical",
+            details=json.dumps({"severity": "critical", "path": "/api/v1/assets"}),
+        )
+        for index in range(5):
+            audit.record_audit_event(
+                db,
+                event_type="security.api_auth_failure",
+                subject=f"198.51.100.{80 + index}",
+                result="medium",
+                details=json.dumps({"severity": "medium", "path": "/api/v1/assets"}),
+            )
+        db.commit()
+
+    filtered = client.get(
+        "/api/v1/security/events?severity=critical&limit=1",
+        headers=API_HEADERS,
+    )
+    assert filtered.status_code == 200
+    rows = filtered.json()
+    assert len(rows) == 1
+    assert rows[0]["severity"] == "critical"
+
+    # Also verify legacy tenant row is seeded during non-production lifespan.
+    with SessionLocal() as db:
+        assert db.get(models.Tenant, models.LEGACY_TENANT_ID) is not None
+
+
+def test_multiple_security_alerts_all_dispatched_via_background_tasks(client, monkeypatch):
+    main_module = importlib.import_module("app.main")
+    sent = []
+    monkeypatch.setattr(
+        main_module,
+        "persist_security_evidence",
+        lambda *_args, **_kwargs: [
+            {"event_type": "security.api_auth_failure", "id": "1"},
+            {"event_type": "security.brute_force_detected", "id": "2"},
+        ],
+    )
+    monkeypatch.setattr(
+        main_module,
+        "_send_security_webhook",
+        lambda url, secret, payload: sent.append(payload["id"]),
+    )
+    monkeypatch.setattr(
+        main_module.settings, "security_alert_webhook_url", "https://hooks.example.com/alert"
+    )
+    monkeypatch.setattr(main_module.settings, "security_alert_webhook_secret", "W" * 32)
+
+    response = client.get("/api/v1/assets", headers={"X-API-Key": "wrong-key"})
+    assert response.status_code == 401
+    assert sent == ["1", "2"]
+
+
+def test_retry_assessment_job_enforces_queue_capacity(client, monkeypatch):
+    jobs_route = importlib.import_module("app.routes.jobs")
+    created = client.post(
+        "/api/v1/assets",
+        headers=API_HEADERS,
+        json=_asset_payload("retrycap.example.com"),
+    )
+    assert created.status_code == 201
+    asset_id = created.json()["id"]
+
+    with SessionLocal() as db:
+        now = datetime.now(UTC)
+        failed_job = AssessmentJob(
+            asset_id=asset_id,
+            target="retrycap.example.com",
+            status="failed",
+            available_at=now,
+            attempts=1,
+            max_attempts=3,
+        )
+        db.add(failed_job)
+        db.commit()
+        failed_job_id = failed_job.id
+
+    monkeypatch.setattr(jobs_route.settings, "max_pending_assessment_jobs", 0)
+    response = client.post(
+        f"/api/v1/assessment-jobs/{failed_job_id}/retry",
+        headers=API_HEADERS,
+    )
+    assert response.status_code == 429
+    assert "Retry-After" in response.headers
+
+
+def test_asset_drift_and_sarif_and_security_csv_exports(client):
+    asset_resp = client.post(
+        "/api/v1/assets",
+        headers=API_HEADERS,
+        json=_asset_payload("drift.example.com"),
+    )
+    assert asset_resp.status_code == 201
+    asset_id = asset_resp.json()["id"]
+
+    # No assessments yet -> has_baseline is False.
+    empty_drift = client.get(f"/api/v1/assets/{asset_id}/drift", headers=API_HEADERS)
+    assert empty_drift.status_code == 200
+    assert empty_drift.json()["has_baseline"] is False
+
+    models = importlib.import_module("app.models")
+    with SessionLocal() as db:
+        asset_obj = db.get(models.Asset, asset_id)
+        first = _persist_assessment(
+            db,
+            {
+                "target": "drift.example.com",
+                "status": "completed",
+                "score": 60,
+                "risk_level": "high",
+                "findings": [
+                    {
+                        "code": "MISSING_HSTS",
+                        "title": "Missing HSTS",
+                        "severity": "high",
+                        "category": "web-security",
+                        "description": "No HSTS header.",
+                        "recommendation": "Enable HSTS.",
+                    },
+                    {
+                        "code": "MISSING_CSP",
+                        "title": "Missing CSP",
+                        "severity": "medium",
+                        "category": "web-security",
+                        "description": "No CSP header.",
+                        "recommendation": "Set CSP.",
+                    },
+                ],
+                "evidence": {},
+                "risk_explanation": {},
+            },
+            asset=asset_obj,
+        )
+        first.created_at = datetime.now(UTC) - timedelta(hours=2)
+        db.commit()
+
+        second = _persist_assessment(
+            db,
+            {
+                "target": "drift.example.com",
+                "status": "completed",
+                "score": 35,
+                "risk_level": "medium",
+                "findings": [
+                    {
+                        "code": "MISSING_CSP",
+                        "title": "Missing CSP",
+                        "severity": "medium",
+                        "category": "web-security",
+                        "description": "No CSP header.",
+                        "recommendation": "Set CSP.",
+                    },
+                    {
+                        "code": "MISSING_NOSNIFF",
+                        "title": "Missing nosniff",
+                        "severity": "low",
+                        "category": "web-security",
+                        "description": "No nosniff header.",
+                        "recommendation": "Add nosniff.",
+                    },
+                ],
+                "evidence": {},
+                "risk_explanation": {},
+            },
+            asset=asset_obj,
+        )
+        second_id = second.id
+
+    drift = client.get(f"/api/v1/assets/{asset_id}/drift", headers=API_HEADERS)
+    assert drift.status_code == 200
+    body = drift.json()
+    assert body["has_baseline"] is True
+    assert body["score_delta"] == -25
+    assert body["persisting_count"] == 1
+    assert [item["code"] for item in body["new_findings"]] == ["MISSING_NOSNIFF"]
+    assert [item["code"] for item in body["resolved_findings"]] == ["MISSING_HSTS"]
+
+    # Single-assessment SARIF 2.1.0 export.
+    single_sarif = client.get(f"/api/v1/assessments/{second_id}/sarif", headers=API_HEADERS)
+    assert single_sarif.status_code == 200
+    assert single_sarif.headers["content-type"].startswith("application/sarif+json")
+    sarif_doc = single_sarif.json()
+    assert sarif_doc["version"] == "2.1.0"
+    assert len(sarif_doc["runs"][0]["results"]) == 2
+    assert {r["ruleId"] for r in sarif_doc["runs"][0]["results"]} == {
+        "MISSING_CSP",
+        "MISSING_NOSNIFF",
+    }
+
+    # Global findings SARIF export.
+    bulk_sarif = client.get("/api/v1/exports/findings.sarif?limit=10", headers=API_HEADERS)
+    assert bulk_sarif.status_code == 200
+    assert bulk_sarif.json()["version"] == "2.1.0"
+
+    # Security telemetry CSV export.
+    sec_csv = client.get("/api/v1/exports/security.csv", headers=API_HEADERS)
+    assert sec_csv.status_code == 200
+    assert sec_csv.headers["content-type"].startswith("text/csv")
+    assert "event_type,severity,source_ip" in sec_csv.text
+
+    # Enriched overview fields.
+    ov = client.get("/api/v1/overview", headers=API_HEADERS)
+    assert ov.status_code == 200
+    ov_data = ov.json()
+    assert set(ov_data["severity_counts"].keys()) == {"critical", "high", "medium", "low", "info"}
+    assert "pending_job_count" in ov_data
+    assert "dead_letter_job_count" in ov_data
+    assert "expiring_authorization_count" in ov_data

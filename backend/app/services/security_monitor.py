@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address, ip_network
 from urllib.parse import unquote
@@ -36,7 +37,7 @@ def classify_honeypot_path(path: str) -> str | None:
     decoy or a child path, so names such as '.env.example' are not false hits.
     """
     decoded = unquote((path or "").split("?", 1)[0], errors="replace")
-    normalized = decoded.replace("\\", "/").casefold()
+    normalized = re.sub(r"/+", "/", decoded.replace("\\", "/").casefold())
     if not normalized.startswith("/"):
         normalized = "/" + normalized
     for prefix, rule_id in _HONEYPOT_PATHS:

@@ -71,7 +71,7 @@ jobs:
       - name: Validate PostgreSQL migration upgrade and downgrade
         env:
           SENTINEL_DATABASE_URL: postgresql+psycopg://sentinel:ci-only-postgres-password@localhost:5432/sentinel_test
-        run: alembic upgrade head && alembic downgrade -1 && alembic upgrade head
+        run: alembic upgrade head && alembic check && alembic downgrade -1 && alembic upgrade head
 
   frontend:
     name: Frontend security and build

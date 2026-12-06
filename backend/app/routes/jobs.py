@@ -20,6 +20,9 @@ from app.services.scope import ScopeViolation, authorize_domain
 router = APIRouter(prefix="/api/v1")
 settings = get_settings()
 _IDEMPOTENCY_PATTERN = re.compile(r"^[\x21-\x7e]{8,128}$")
+# Distinct from worker.WORKER_TICK_LOCK_KEY (0x53454E54494E454C) so a long-running
+# scheduled tick never blocks API job enqueue/retry transactions.
+JOB_QUEUE_ADMISSION_LOCK_KEY = 0x53454E54494E454D
 
 
 def _aware_utc(value: datetime) -> datetime:
@@ -47,6 +50,31 @@ def _get_job_for_update(db: Session, job_id: str) -> AssessmentJob:
     if item is None:
         raise HTTPException(status_code=404, detail="Assessment job not found.")
     return item
+
+
+def _acquire_queue_admission_lock(db: Session) -> None:
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_id)"),
+            {"lock_id": JOB_QUEUE_ADMISSION_LOCK_KEY},
+        )
+
+
+def _ensure_queue_capacity(db: Session) -> None:
+    pending_jobs = (
+        db.scalar(
+            select(func.count())
+            .select_from(AssessmentJob)
+            .where(AssessmentJob.status.in_(("queued", "running", "cancel_requested")))
+        )
+        or 0
+    )
+    if pending_jobs >= settings.max_pending_assessment_jobs:
+        raise HTTPException(
+            status_code=429,
+            detail="Assessment queue is at capacity. Retry later.",
+            headers={"Retry-After": str(settings.rate_limit_window_seconds)},
+        )
 
 
 def _record_job_event(db: Session, event_type: str, job: AssessmentJob, result: str = "success"):
@@ -90,11 +118,7 @@ def create_assessment_job(
     try:
         # Serialize admission checks across API instances so concurrent requests
         # cannot all observe the same free queue slot and exceed the global cap.
-        if db.get_bind().dialect.name == "postgresql":
-            db.execute(
-                text("SELECT pg_advisory_xact_lock(:lock_id)"),
-                {"lock_id": 0x53454E54494E454C},
-            )
+        _acquire_queue_admission_lock(db)
 
         # Check idempotency only after acquiring the admission lock. A retry of an
         # existing request must remain successful even when the queue is full.
@@ -111,32 +135,15 @@ def create_assessment_job(
                 response.status_code = status.HTTP_200_OK
                 return existing
 
-        pending_jobs = (
-            db.scalar(
-                select(func.count())
-                .select_from(AssessmentJob)
-                .where(AssessmentJob.status.in_(("queued", "running", "cancel_requested")))
-            )
-            or 0
-        )
-        if pending_jobs >= settings.max_pending_assessment_jobs:
-            raise HTTPException(
-                status_code=429,
-                detail="Assessment queue is at capacity. Retry later.",
-                headers={"Retry-After": str(settings.rate_limit_window_seconds)},
-            )
+        _ensure_queue_capacity(db)
 
         item = enqueue_assessment_job(
             db,
             asset,
             scheduled_for=payload.scheduled_for,
             idempotency_digest=digest,
+            existing_ok=False,
         )
-        if item.asset_id != asset.id:
-            raise HTTPException(
-                status_code=409,
-                detail="Idempotency-Key was already used for a different asset.",
-            )
         _record_job_event(db, "assessment.job.queued", item)
         db.commit()
         db.refresh(item)
@@ -222,6 +229,7 @@ def cancel_assessment_job(job_id: str, db: Session = Depends(get_db)):
     dependencies=[Depends(require_api_key)],
 )
 def retry_assessment_job(job_id: str, db: Session = Depends(get_db)):
+    _acquire_queue_admission_lock(db)
     item = _get_job_for_update(db, job_id)
     if item.asset_id is None:
         raise HTTPException(status_code=409, detail="The original asset is no longer available.")
@@ -229,6 +237,8 @@ def retry_assessment_job(job_id: str, db: Session = Depends(get_db)):
     if asset is None:
         raise HTTPException(status_code=409, detail="The original asset is no longer available.")
     _ensure_asset_authorization(asset)
+    if item.status in ("failed", "dead_letter"):
+        _ensure_queue_capacity(db)
     try:
         retry_job(db, item)
     except ValueError as exc:

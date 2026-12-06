@@ -1,6 +1,6 @@
 """Deterministic and explainable risk aggregation for posture findings."""
 
-from math import exp
+from math import exp, isfinite
 
 SEVERITY_POINTS = {"critical": 100.0, "high": 70.0, "medium": 35.0, "low": 10.0, "info": 1.0}
 
@@ -21,6 +21,8 @@ def calculate_risk(findings: list[dict], context: dict | None = None) -> dict:
         criticality = float(criticality)
     except (TypeError, ValueError):
         criticality = 1.0
+    if not isfinite(criticality):
+        criticality = 1.0
     criticality = min(1.5, max(0.5, criticality))
 
     unique: dict[str, dict] = {}
@@ -34,6 +36,8 @@ def calculate_risk(findings: list[dict], context: dict | None = None) -> dict:
         try:
             confidence = float(finding.get("confidence", 1.0))
         except (TypeError, ValueError):
+            confidence = 1.0
+        if not isfinite(confidence):
             confidence = 1.0
         confidence = min(1.0, max(0.25, confidence))
         normalized = {

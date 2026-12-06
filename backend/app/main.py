@@ -16,24 +16,35 @@ from redis.asyncio import Redis
 from sqlalchemy import desc, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTasks
 
 from app.auth import ROLE_PERMISSIONS, ApiPrincipal, require_api_key
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import ApiCredential, Assessment, Asset, AuditEvent, RemediationTask
+from app.models import (
+    LEGACY_TENANT_ID,
+    ApiCredential,
+    Assessment,
+    AssessmentJob,
+    Asset,
+    AuditEvent,
+    RemediationTask,
+    Tenant,
+)
 from app.plans import get_public_plan_catalog
 from app.routes.jobs import router as assessment_jobs_router
 from app.schemas import (
     AssessmentRequest,
     AssessmentResponse,
     AssetCreate,
+    AssetDriftResponse,
     AssetResponse,
     AssetUpdate,
     CredentialCreate,
     CredentialCreatedResponse,
     CredentialResponse,
     CredentialRevokeResponse,
+    DriftFindingItem,
     OverviewResponse,
     RemediationCreate,
     RemediationResponse,
@@ -53,8 +64,8 @@ from app.services.security_monitor import (
     classify_security_response,
     persist_security_evidence,
     resolve_client_ip,
-    sign_alert_payload,
 )
+from app.services.webhook import deliver_security_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +76,21 @@ async def lifespan(application: FastAPI):
     # Uvicorn; schema changes must never be hidden behind create_all.
     if settings.environment != "production":
         Base.metadata.create_all(bind=engine)
+        with SessionLocal() as db:
+            if db.get(Tenant, LEGACY_TENANT_ID) is None:
+                db.add(
+                    Tenant(
+                        id=LEGACY_TENANT_ID,
+                        slug="legacy-installation",
+                        name="Legacy Installation",
+                        workspace_type="legacy",
+                        status="active",
+                    )
+                )
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
 
     redis_client: Redis | None = None
     application.state.redis = None
@@ -107,36 +133,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "X-API-Key", "Idempotency-Key"],
-)
-app.add_middleware(
     RequestBodySizeLimitMiddleware,
     max_bytes=settings.max_request_body_bytes,
 )
 
 
 async def _send_security_webhook(url: str, secret: str, payload: dict) -> None:
-    body, signature = sign_alert_payload(payload, secret)
     try:
-        async with httpx.AsyncClient(
-            timeout=4.0,
-            follow_redirects=False,
-            trust_env=False,
-        ) as client:
-            response = await client.post(
-                url,
-                content=body,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-SENTINEL-Signature": signature,
-                    "X-SENTINEL-Event": str(payload.get("rule_id", "security-event")),
-                },
-            )
-            response.raise_for_status()
+        await deliver_security_webhook(url, secret, payload)
     except (httpx.HTTPError, ValueError):
         # Do not log the URL, secret, body or any attacker-supplied values.
         logger.warning("Security webhook delivery failed.")
@@ -259,7 +263,7 @@ async def security_response_headers(request, call_next):
         # Do not write unbounded honeypot/auth telemetry when the shared
         # protection store is absent; production API protection fails closed.
         signal = None
-    if signal and limiter is not None and source_ip != "unknown":
+    if signal and limiter is not None:
         try:
             event_identity = hashlib.sha256(source_ip.encode("utf-8")).hexdigest()
             event_budget = await limiter.check(
@@ -288,20 +292,43 @@ async def security_response_headers(request, call_next):
                     auth_failure_window_seconds=settings.auth_failure_window_seconds,
                 )
                 db.commit()
-            if settings.security_alert_webhook_url and settings.security_alert_webhook_secret:
+            if (
+                alerts
+                and settings.security_alert_webhook_url
+                and settings.security_alert_webhook_secret
+            ):
+                tasks = BackgroundTasks()
+                existing_background = response.background
+                if isinstance(existing_background, BackgroundTasks):
+                    tasks.tasks.extend(existing_background.tasks)
+                elif existing_background is not None:
+                    tasks.tasks.append(existing_background)
                 for alert in alerts:
-                    response.background = BackgroundTask(
+                    tasks.add_task(
                         _send_security_webhook,
                         settings.security_alert_webhook_url,
                         settings.security_alert_webhook_secret,
                         alert,
                     )
+                response.background = tasks
         except Exception:
             # Evidence persistence must not turn an otherwise handled request
             # into an application error; the server log carries only the class.
             logger.exception("Unable to persist SENTINEL security evidence.")
 
     return response
+
+
+# Registered last so CORSMiddleware is outermost and attaches CORS headers even
+# to early 413/429/503 responses emitted by inner protection middlewares.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-API-Key", "Idempotency-Key"],
+    expose_headers=["Retry-After", "X-Request-ID"],
+)
 
 
 @app.post("/internal/worker/tick", include_in_schema=False)
@@ -561,7 +588,13 @@ def read_config():
 )
 def overview(db: Session = Depends(get_db)):
     assessment_count = db.scalar(select(func.count()).select_from(Assessment)) or 0
-    findings_count = sum(len(item.findings or []) for item in db.scalars(select(Assessment)).all())
+    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    findings_count = 0
+    for findings in db.scalars(select(Assessment.findings)).all():
+        for finding in findings or []:
+            findings_count += 1
+            level = str(finding.get("severity", "info")).lower()
+            severity_counts[level if level in severity_counts else "info"] += 1
     high_risk_count = (
         db.scalar(
             select(func.count())
@@ -582,6 +615,36 @@ def overview(db: Session = Depends(get_db)):
         )
         or 0
     )
+    pending_job_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(AssessmentJob)
+            .where(AssessmentJob.status.in_(("queued", "running", "cancel_requested")))
+        )
+        or 0
+    )
+    dead_letter_job_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(AssessmentJob)
+            .where(AssessmentJob.status == "dead_letter")
+        )
+        or 0
+    )
+    now = datetime.now(UTC)
+    expiry_horizon = now + timedelta(days=14)
+    expiring_authorization_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(Asset)
+            .where(
+                Asset.status == "active",
+                Asset.authorization_expires_at > now,
+                Asset.authorization_expires_at <= expiry_horizon,
+            )
+        )
+        or 0
+    )
     return OverviewResponse(
         assessment_count=assessment_count,
         findings_count=findings_count,
@@ -590,6 +653,10 @@ def overview(db: Session = Depends(get_db)):
         asset_count=asset_count,
         active_asset_count=active_asset_count,
         open_remediation_count=open_remediation_count,
+        severity_counts=severity_counts,
+        pending_job_count=pending_job_count,
+        dead_letter_job_count=dead_letter_job_count,
+        expiring_authorization_count=expiring_authorization_count,
     )
 
 
@@ -738,6 +805,76 @@ def list_assessments(
 
 
 @app.get(
+    "/api/v1/assets/{asset_id}/drift",
+    response_model=AssetDriftResponse,
+    dependencies=[Depends(require_api_key)],
+)
+def get_asset_drift(asset_id: str, db: Session = Depends(get_db)):
+    """Compare an asset's latest assessment against its immediately preceding review."""
+    asset = db.get(Asset, asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+    recent = db.scalars(
+        select(Assessment)
+        .where(Assessment.asset_id == asset.id)
+        .order_by(desc(Assessment.created_at), desc(Assessment.id))
+        .limit(2)
+    ).all()
+    if not recent:
+        return AssetDriftResponse(asset_id=asset.id, hostname=asset.hostname, has_baseline=False)
+
+    latest = recent[0]
+    latest_map = {
+        str(item.get("code")): item for item in (latest.findings or []) if item.get("code")
+    }
+    if len(recent) < 2:
+        return AssetDriftResponse(
+            asset_id=asset.id,
+            hostname=asset.hostname,
+            has_baseline=False,
+            latest_assessment_id=latest.id,
+            latest_created_at=latest.created_at,
+            latest_score=latest.score,
+            latest_risk_level=latest.risk_level,
+            persisting_count=len(latest_map),
+        )
+
+    previous = recent[1]
+    previous_map = {
+        str(item.get("code")): item for item in (previous.findings or []) if item.get("code")
+    }
+    new_codes = sorted(set(latest_map) - set(previous_map))
+    resolved_codes = sorted(set(previous_map) - set(latest_map))
+    persisting_count = len(set(latest_map) & set(previous_map))
+
+    def _to_delta(item: dict) -> DriftFindingItem:
+        return DriftFindingItem(
+            code=str(item.get("code", "")),
+            title=str(item.get("title", item.get("code", ""))),
+            severity=str(item.get("severity", "info")).lower(),
+            category=str(item.get("category", "security")),
+        )
+
+    return AssetDriftResponse(
+        asset_id=asset.id,
+        hostname=asset.hostname,
+        has_baseline=True,
+        latest_assessment_id=latest.id,
+        latest_created_at=latest.created_at,
+        latest_score=latest.score,
+        latest_risk_level=latest.risk_level,
+        previous_assessment_id=previous.id,
+        previous_created_at=previous.created_at,
+        previous_score=previous.score,
+        previous_risk_level=previous.risk_level,
+        score_delta=latest.score - previous.score,
+        new_findings=[_to_delta(latest_map[code]) for code in new_codes],
+        resolved_findings=[_to_delta(previous_map[code]) for code in resolved_codes],
+        persisting_count=persisting_count,
+    )
+
+
+@app.get(
     "/api/v1/assessments/{assessment_id}",
     response_model=AssessmentResponse,
     dependencies=[Depends(require_api_key)],
@@ -747,6 +884,38 @@ def get_assessment(assessment_id: str, db: Session = Depends(get_db)):
     if not item:
         raise HTTPException(status_code=404, detail="Assessment not found.")
     return item
+
+
+@app.get(
+    "/api/v1/assessments/{assessment_id}/sarif",
+    dependencies=[Depends(require_api_key)],
+)
+def export_assessment_sarif(assessment_id: str, db: Session = Depends(get_db)):
+    """Export a single assessment's findings in OASIS SARIF 2.1.0 format."""
+    from app.services.exports import render_sarif
+
+    item = db.get(Assessment, assessment_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Assessment not found.")
+    sarif_content = render_sarif([item], tool_version=app.version)
+    db.add(
+        record_audit_event(
+            db,
+            event_type="data.exported",
+            subject=item.target,
+            details=f"dataset=assessment; assessment_id={item.id}; findings={len(item.findings or [])}; format=sarif",
+        )
+    )
+    db.commit()
+    return Response(
+        content=sarif_content,
+        media_type="application/sarif+json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="sentinel-assessment-{item.id[:12]}.sarif.json"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post(
@@ -943,22 +1112,24 @@ def list_security_events(
         select(AuditEvent)
         .where(AuditEvent.event_type.like("security.%"))
         .order_by(desc(AuditEvent.created_at), desc(AuditEvent.sequence_no))
-        .limit(limit)
     )
-    events = db.scalars(statement).all()
+    if severity:
+        statement = statement.where(AuditEvent.result == severity)
+    events = db.scalars(statement.limit(limit)).all()
     results = []
     for event in events:
         try:
             details = json.loads(event.details)
         except (TypeError, ValueError):
             details = {}
-        if severity and details.get("severity") != severity:
+        effective_severity = details.get("severity", event.result)
+        if severity and effective_severity != severity:
             continue
         results.append(
             {
                 "id": event.id,
                 "event_type": event.event_type,
-                "severity": details.get("severity", event.result),
+                "severity": effective_severity,
                 "source_ip": event.subject,
                 "details": details,
                 "sequence_no": event.sequence_no,
@@ -969,14 +1140,43 @@ def list_security_events(
     return results
 
 
+@app.get("/api/v1/exports/findings.sarif", dependencies=[Depends(require_api_key)])
+def export_findings_sarif(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """Export retained assessment findings in OASIS SARIF 2.1.0 JSON format."""
+    from app.services.exports import render_sarif
+
+    items = db.scalars(select(Assessment).order_by(desc(Assessment.created_at)).limit(limit)).all()
+    sarif_content = render_sarif(items, tool_version=app.version)
+    total_findings = sum(len(item.findings or []) for item in items)
+    db.add(
+        record_audit_event(
+            db,
+            event_type="data.exported",
+            subject="findings",
+            details=f"dataset=findings; assessments={len(items)}; findings={total_findings}; format=sarif",
+        )
+    )
+    db.commit()
+    return Response(
+        content=sarif_content,
+        media_type="application/sarif+json; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="sentinel-findings.sarif.json"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.get("/api/v1/exports/{dataset}.csv", dependencies=[Depends(require_api_key)])
 def export_dataset(dataset: str, db: Session = Depends(get_db)):
     """Export a bounded operational dataset; spreadsheet formula payloads are neutralized."""
-    from fastapi.responses import Response
-
     from app.services.exports import render_csv
 
-    if dataset not in {"assets", "assessments", "findings", "remediations", "audit"}:
+    if dataset not in {"assets", "assessments", "findings", "remediations", "audit", "security"}:
         raise HTTPException(status_code=404, detail="Unknown export dataset.")
 
     if dataset == "assets":
@@ -1103,6 +1303,36 @@ def export_dataset(dataset: str, db: Session = Depends(get_db)):
                 item.notes,
                 item.created_at.isoformat(),
                 item.updated_at.isoformat(),
+            ]
+            for item in items
+        ]
+    elif dataset == "security":
+        items = db.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.event_type.like("security.%"))
+            .order_by(desc(AuditEvent.created_at), desc(AuditEvent.sequence_no))
+            .limit(5000)
+        ).all()
+        headers = [
+            "sequence_no",
+            "id",
+            "event_type",
+            "severity",
+            "source_ip",
+            "details",
+            "event_hash",
+            "created_at",
+        ]
+        rows = [
+            [
+                item.sequence_no,
+                item.id,
+                item.event_type,
+                item.result,
+                item.subject,
+                item.details,
+                item.event_hash,
+                item.created_at.isoformat(),
             ]
             for item in items
         ]

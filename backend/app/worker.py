@@ -29,6 +29,9 @@ HEARTBEAT_SECONDS = 10.0
 LEASE_SECONDS = 60
 
 
+_UNSET = object()
+
+
 class PermanentJobError(Exception):
     """An assessment cannot run because authorization or registered scope is invalid."""
 
@@ -42,12 +45,12 @@ def validate_job_asset(
     job: AssessmentJob,
     allowed_domains: list[str],
     now: datetime | None = None,
-    asset_override: Asset | None = None,
+    asset_override: Asset | None | object = _UNSET,
 ) -> Asset:
     if not job.asset_id:
         raise PermanentJobError("The registered asset is no longer available.")
-    asset = asset_override or db.get(Asset, job.asset_id)
-    if asset is None:
+    asset = db.get(Asset, job.asset_id) if asset_override is _UNSET else asset_override
+    if not isinstance(asset, Asset):
         raise PermanentJobError("The registered asset is no longer available.")
     if asset.status != "active":
         raise PermanentJobError("The registered asset is not active.")
@@ -170,14 +173,6 @@ def _claim_job(worker_id: str) -> str | None:
         _record_job_event(db, "assessment.job.claimed", item)
         db.commit()
         return job_id
-
-
-def _finish_cancel(job_id: str, worker_id: str) -> None:
-    with SessionLocal() as db:
-        job = db.scalar(select(AssessmentJob).where(AssessmentJob.id == job_id))
-        if job and finish_cancelled_job(db, job_id, worker_id):
-            _record_job_event(db, "assessment.job.cancelled", job)
-            db.commit()
 
 
 def _fail_permanently(job_id: str, worker_id: str, summary: str) -> None:
@@ -375,8 +370,12 @@ def _worker_tick_single_flight():
                     ).scalar_one()
                     connection.commit()
                 except Exception:
-                    connection.rollback()
-                    raise
+                    with contextlib.suppress(Exception):
+                        connection.rollback()
+                    # Session-level advisory locks are released automatically when
+                    # the underlying PostgreSQL session closes; avoid masking a
+                    # completed tick result or original exception.
+                    LOGGER.warning("Unable to explicitly release worker tick advisory lock.")
 
 
 async def process_one_job() -> str | None:

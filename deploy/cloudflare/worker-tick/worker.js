@@ -39,7 +39,9 @@ export default {
       },
       body: "{}",
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      // Match the backend passive assessment timeout budget (default ~15.5s, up to 27.5s)
+    // while staying inside Cloudflare Workers scheduled handler limits (30s).
+    signal: AbortSignal.timeout(25_000),
     })
       .then((response) => {
         if (!response.ok) {

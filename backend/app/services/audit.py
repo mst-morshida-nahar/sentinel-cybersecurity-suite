@@ -81,6 +81,9 @@ def record_audit_event(
     )
     event.event_hash = hashlib.sha256(_event_payload(event, previous_hash)).hexdigest()
     db.add(event)
+    # Flush so consecutive record_audit_event() calls inside one transaction
+    # observe the latest sequence_no/event_hash even when autoflush=False.
+    db.flush()
     return event
 
 

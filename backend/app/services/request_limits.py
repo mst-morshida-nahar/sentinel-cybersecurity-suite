@@ -29,16 +29,15 @@ class RequestBodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = {key.lower(): value for key, value in scope.get("headers", [])}
-        declared_length = headers.get(b"content-length")
-        if declared_length:
-            try:
-                if int(declared_length) > self.max_bytes:
-                    await self._reject(scope, receive, send)
-                    return
-            except ValueError:
-                # The HTTP server/framework remains responsible for malformed lengths.
-                pass
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"content-length" and value:
+                try:
+                    if int(value) > self.max_bytes:
+                        await self._reject(scope, receive, send)
+                        return
+                except ValueError:
+                    # The HTTP server/framework remains responsible for malformed lengths.
+                    pass
 
         received = 0
         response_started = False

@@ -372,7 +372,7 @@ export default function CyberScene({ status, compact = false }: CyberSceneProps)
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let frame = 0;
     let elapsed = 0;
-    let visible = true;
+    let inViewport = true;
     let previousTime = 0;
 
     const resize = () => {
@@ -391,21 +391,23 @@ export default function CyberScene({ status, compact = false }: CyberSceneProps)
 
     const intersectionObserver = new IntersectionObserver(
       (entries) => {
-        visible = entries[0]?.isIntersecting ?? true;
-        if (visible && !reducedMotion) previousTime = 0;
+        inViewport = entries[0]?.isIntersecting ?? true;
+        if (inViewport && !reducedMotion) previousTime = 0;
       },
       { threshold: 0.02 },
     );
     intersectionObserver.observe(host);
 
     const onVisibilityChange = () => {
-      if (document.visibilityState !== "visible") visible = false;
+      if (document.visibilityState === "visible" && !reducedMotion) {
+        previousTime = 0;
+      }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     const animate = (time: number) => {
       frame = window.requestAnimationFrame(animate);
-      if (!visible || document.visibilityState !== "visible" || reducedMotion) return;
+      if (!inViewport || document.visibilityState !== "visible" || reducedMotion) return;
       const delta = previousTime ? Math.min((time - previousTime) / 1000, 0.05) : 0;
       previousTime = time;
       elapsed += delta;

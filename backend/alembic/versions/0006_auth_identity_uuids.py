@@ -95,8 +95,15 @@ def _ensure_uuid_type(table: str, name: str) -> None:
     raise RuntimeError(f"UUID identity migration is not implemented for {dialect}.")
 
 
-def _has_auth_foreign_key(table: str, column: str) -> bool:
-    for item in _inspector().get_foreign_keys(table):
+def _current_postgres_schema() -> str:
+    schema = op.get_bind().execute(text("SELECT current_schema()")).scalar_one()
+    if not schema:
+        raise RuntimeError("Unable to determine the active PostgreSQL schema.")
+    return str(schema)
+
+
+def _has_auth_foreign_key(table: str, column: str, schema: str) -> bool:
+    for item in _inspector().get_foreign_keys(table, schema=schema):
         if (
             item.get("constrained_columns") == [column]
             and item.get("referred_schema") == "auth"
@@ -115,7 +122,8 @@ def _ensure_auth_foreign_key(table: str, name: str, column: str, ondelete: str) 
     # migratable there without manufacturing an incomplete auth schema.
     if not _inspector().has_table("users", schema="auth"):
         return
-    if _has_auth_foreign_key(table, column):
+    source_schema = _current_postgres_schema()
+    if _has_auth_foreign_key(table, column, source_schema):
         return
     op.create_foreign_key(
         name,
@@ -123,7 +131,7 @@ def _ensure_auth_foreign_key(table: str, name: str, column: str, ondelete: str) 
         "users",
         [column],
         ["id"],
-        source_schema="sentinel",
+        source_schema=source_schema,
         referent_schema="auth",
         ondelete=ondelete,
     )
@@ -140,10 +148,13 @@ def upgrade() -> None:
 def _drop_auth_foreign_keys() -> None:
     if op.get_bind().dialect.name != "postgresql":
         return
+    source_schema = _current_postgres_schema()
     for table, name, _column, _ondelete in AUTH_FOREIGN_KEYS:
-        names = {item.get("name") for item in _inspector().get_foreign_keys(table)}
+        names = {
+            item.get("name") for item in _inspector().get_foreign_keys(table, schema=source_schema)
+        }
         if name in names:
-            op.drop_constraint(name, table, type_="foreignkey", schema="sentinel")
+            op.drop_constraint(name, table, type_="foreignkey", schema=source_schema)
 
 
 def downgrade() -> None:

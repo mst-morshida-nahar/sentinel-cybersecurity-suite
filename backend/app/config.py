@@ -198,9 +198,7 @@ class Settings(BaseSettings):
                         "SENTINEL_WORKER_TICK_SECRET must contain at least 32 non-placeholder characters"
                     )
             if self.process_role == "api":
-                if (
-                    not keys and not any(item["role"] == "admin" for item in role_credentials)
-                ) or any(len(key) < 32 for key in keys):
+                if not keys and not any(item["role"] == "admin" for item in role_credentials):
                     errors.append("Configure a strong bootstrap admin API key")
                 if any(len(key) < 32 for key in keys):
                     errors.append(

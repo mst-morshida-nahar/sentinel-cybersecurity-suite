@@ -47,6 +47,26 @@ function validateApiOrigin(value) {
   return parsed.origin;
 }
 
+function isApiOriginConfigured(env) {
+  try {
+    validateApiOrigin(env?.SENTINEL_API_ORIGIN);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stripHopByHopHeaders(headers) {
+  const connectionValue = headers.get("connection");
+  if (connectionValue) {
+    for (const token of connectionValue.split(",")) {
+      const name = token.trim().toLowerCase();
+      if (name) headers.delete(name);
+    }
+  }
+  for (const name of HOP_BY_HOP_HEADERS) headers.delete(name);
+}
+
 export default {
   async fetch(request, env) {
     const requestUrl = new URL(request.url);
@@ -61,7 +81,7 @@ export default {
       return jsonResponse({
         status: "ok",
         service: "sentinel-api-edge-proxy",
-        upstreamConfigured: true,
+        upstreamConfigured: isApiOriginConfigured(env),
       });
     }
 
@@ -94,7 +114,7 @@ export default {
     }
 
     const headers = new Headers(request.headers);
-    for (const name of HOP_BY_HOP_HEADERS) headers.delete(name);
+    stripHopByHopHeaders(headers);
     headers.set("x-forwarded-host", requestUrl.host);
     headers.set("x-forwarded-proto", "https");
 

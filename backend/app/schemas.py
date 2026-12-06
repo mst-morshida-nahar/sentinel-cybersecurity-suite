@@ -1,6 +1,20 @@
 from datetime import UTC, datetime, timedelta
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _normalize_tags(values: list[str]) -> list[str]:
+    clean = [value.strip() for value in values]
+    if any(not value or len(value) > 32 for value in clean):
+        raise ValueError("Tags must contain 1 to 32 characters.")
+    return list(dict.fromkeys(clean))
+
+
+def _require_non_blank(value: str, *, field_name: str, min_length: int) -> str:
+    clean = value.strip()
+    if len(clean) < min_length:
+        raise ValueError(f"{field_name} must contain at least {min_length} non-space characters.")
+    return clean
 
 
 class AssessmentRequest(BaseModel):
@@ -10,6 +24,8 @@ class AssessmentRequest(BaseModel):
 
 
 class AssessmentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     asset_id: str | None = None
     target: str
@@ -71,6 +87,43 @@ class OverviewResponse(BaseModel):
     asset_count: int = 0
     active_asset_count: int = 0
     open_remediation_count: int = 0
+    severity_counts: dict[str, int] = Field(
+        default_factory=lambda: {
+            "critical": 0,
+            "high": 0,
+            "medium": 0,
+            "low": 0,
+            "info": 0,
+        }
+    )
+    pending_job_count: int = 0
+    dead_letter_job_count: int = 0
+    expiring_authorization_count: int = 0
+
+
+class DriftFindingItem(BaseModel):
+    code: str
+    title: str
+    severity: str
+    category: str = "security"
+
+
+class AssetDriftResponse(BaseModel):
+    asset_id: str
+    hostname: str
+    has_baseline: bool
+    latest_assessment_id: str | None = None
+    latest_created_at: datetime | None = None
+    latest_score: int | None = None
+    latest_risk_level: str | None = None
+    previous_assessment_id: str | None = None
+    previous_created_at: datetime | None = None
+    previous_score: int | None = None
+    previous_risk_level: str | None = None
+    score_delta: int = 0
+    new_findings: list[DriftFindingItem] = Field(default_factory=list)
+    resolved_findings: list[DriftFindingItem] = Field(default_factory=list)
+    persisting_count: int = 0
 
 
 class AssetCreate(BaseModel):
@@ -92,13 +145,25 @@ class AssetCreate(BaseModel):
             raise ValueError("Authorization expiry must be in the future.")
         return value
 
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        return _require_non_blank(value, field_name="Asset name", min_length=2)
+
+    @field_validator("owner")
+    @classmethod
+    def validate_owner(cls, value: str) -> str:
+        return _require_non_blank(value, field_name="Owner", min_length=2)
+
+    @field_validator("authorization_reference")
+    @classmethod
+    def validate_authorization_reference(cls, value: str) -> str:
+        return _require_non_blank(value, field_name="Authorization reference", min_length=4)
+
     @field_validator("tags")
     @classmethod
     def validate_tags(cls, values: list[str]) -> list[str]:
-        clean = [value.strip() for value in values]
-        if any(not value or len(value) > 32 for value in clean):
-            raise ValueError("Tags must contain 1 to 32 characters.")
-        return list(dict.fromkeys(clean))
+        return _normalize_tags(values)
 
 
 class AssetUpdate(BaseModel):
@@ -111,6 +176,38 @@ class AssetUpdate(BaseModel):
     status: str | None = Field(default=None, pattern="^(active|paused|inactive)$")
     tags: list[str] | None = Field(default=None, max_length=20)
 
+    @field_validator("name")
+    @classmethod
+    def validate_update_name(cls, value: str | None) -> str | None:
+        return (
+            _require_non_blank(value, field_name="Asset name", min_length=2)
+            if value is not None
+            else None
+        )
+
+    @field_validator("owner")
+    @classmethod
+    def validate_update_owner(cls, value: str | None) -> str | None:
+        return (
+            _require_non_blank(value, field_name="Owner", min_length=2)
+            if value is not None
+            else None
+        )
+
+    @field_validator("authorization_reference")
+    @classmethod
+    def validate_update_authorization_reference(cls, value: str | None) -> str | None:
+        return (
+            _require_non_blank(value, field_name="Authorization reference", min_length=4)
+            if value is not None
+            else None
+        )
+
+    @field_validator("tags")
+    @classmethod
+    def validate_update_tags(cls, values: list[str] | None) -> list[str] | None:
+        return _normalize_tags(values) if values is not None else None
+
     @field_validator("authorization_expires_at")
     @classmethod
     def validate_expiry(cls, value: datetime | None) -> datetime | None:
@@ -119,6 +216,13 @@ class AssetUpdate(BaseModel):
         if value is not None and value <= datetime.now(UTC):
             raise ValueError("Authorization expiry must be in the future.")
         return value
+
+    @model_validator(mode="after")
+    def reject_explicit_nulls(self):
+        for field_name in self.model_fields_set:
+            if getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null.")
+        return self
 
 
 class AssetResponse(BaseModel):
@@ -165,6 +269,13 @@ class RemediationUpdate(BaseModel):
         if value is not None and (value.tzinfo is None or value.utcoffset() is None):
             raise ValueError("Due date must include a timezone.")
         return value
+
+    @model_validator(mode="after")
+    def reject_non_nullable_nulls(self):
+        for field_name in ("assignee", "status", "notes"):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"{field_name} cannot be null.")
+        return self
 
 
 class RemediationResponse(BaseModel):

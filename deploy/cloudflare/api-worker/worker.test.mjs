@@ -121,3 +121,46 @@ test("returns a bounded 502 response when the upstream fetch fails", async () =>
     globalThis.fetch = originalFetch;
   }
 });
+
+test("edge health reports upstreamConfigured false when origin is missing or unapproved", async () => {
+  for (const env of [{}, { SENTINEL_API_ORIGIN: "https://attacker.example" }]) {
+    const response = await worker.fetch(
+      new Request("https://sentinel-api.tasnimamin38.workers.dev/__sentinel/edge-health"),
+      env,
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      status: "ok",
+      service: "sentinel-api-edge-proxy",
+      upstreamConfigured: false,
+    });
+  }
+});
+
+test("strips custom hop-by-hop headers nominated by the Connection header", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured;
+  globalThis.fetch = async (request) => {
+    captured = request;
+    return new Response("ok", { status: 200 });
+  };
+
+  try {
+    await worker.fetch(
+      new Request("https://sentinel-api.tasnimamin38.workers.dev/healthz", {
+        headers: {
+          connection: "x-internal-hop, keep-alive",
+          "x-internal-hop": "should-be-stripped",
+          "x-api-key": "preserved-key",
+        },
+      }),
+      { SENTINEL_API_ORIGIN: apiOrigin },
+    );
+    assert.equal(captured.headers.get("connection"), null);
+    assert.equal(captured.headers.get("x-internal-hop"), null);
+    assert.equal(captured.headers.get("x-api-key"), "preserved-key");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

@@ -1,16 +1,18 @@
 import hashlib
 import hmac
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db
 from app.models import ApiCredential
+
+_LAST_USED_TOUCH_INTERVAL = timedelta(seconds=60)
 
 
 @dataclass(frozen=True)
@@ -101,9 +103,11 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/assets"): "asset.read",
     ("POST", "/api/v1/assets"): "asset.write",
     ("PATCH", "/api/v1/assets/{asset_id}"): "asset.write",
+    ("GET", "/api/v1/assets/{asset_id}/drift"): "assessment.read",
     ("POST", "/api/v1/assets/{asset_id}/assessments"): "assessment.run",
     ("GET", "/api/v1/assessments"): "assessment.read",
     ("GET", "/api/v1/assessments/{assessment_id}"): "assessment.read",
+    ("GET", "/api/v1/assessments/{assessment_id}/sarif"): "export.read",
     ("POST", "/api/v1/assessments"): "assessment.run",
     ("GET", "/api/v1/remediations"): "remediation.read",
     ("POST", "/api/v1/remediations"): "remediation.write",
@@ -113,6 +117,7 @@ ROUTE_PERMISSIONS: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/audit/integrity"): "audit.read",
     ("GET", "/api/v1/audit"): "audit.read",
     ("GET", "/api/v1/security/events"): "audit.read",
+    ("GET", "/api/v1/exports/findings.sarif"): "export.read",
     ("GET", "/api/v1/exports/{dataset}.csv"): "export.read",
     ("POST", "/api/v1/assessment-jobs"): "job.enqueue",
     ("GET", "/api/v1/assessment-jobs"): "job.read",
@@ -184,15 +189,29 @@ def require_api_key(
         # password. Its 384 bits of entropy make a fast digest suitable for indexed
         # lookup; slow password KDFs are designed for low-entropy human passwords.
         digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
-        managed = db.scalar(
-            select(ApiCredential).where(ApiCredential.key_hash == digest).with_for_update()
-        )
+        managed = db.scalar(select(ApiCredential).where(ApiCredential.key_hash == digest))
         if managed is not None and hmac.compare_digest(managed.key_hash, digest):
             now = datetime.now(UTC)
             expires = _as_utc(managed.expires_at) if managed.expires_at is not None else None
             if managed.revoked_at is None and (expires is None or expires > now):
-                managed.last_used_at = now
-                db.commit()
+                last_used = (
+                    _as_utc(managed.last_used_at) if managed.last_used_at is not None else None
+                )
+                if last_used is None or now - last_used >= _LAST_USED_TOUCH_INTERVAL:
+                    cutoff = now - _LAST_USED_TOUCH_INTERVAL
+                    db.execute(
+                        update(ApiCredential)
+                        .where(
+                            ApiCredential.id == managed.id,
+                            ApiCredential.revoked_at.is_(None),
+                            or_(
+                                ApiCredential.last_used_at.is_(None),
+                                ApiCredential.last_used_at <= cutoff,
+                            ),
+                        )
+                        .values(last_used_at=now)
+                    )
+                    db.commit()
                 principal = ApiPrincipal(
                     credential_id=managed.id,
                     role=managed.role,

@@ -1,16 +1,16 @@
 import type { CSSProperties, FormEvent, ReactNode } from "react";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, ArrowUpRight, Bell, CalendarClock, CheckCircle2, Download,
+  Activity, AlertTriangle, ArrowUpRight, Bell, CalendarClock, CheckCircle2, Clock, Download,
   ChevronDown, ChevronRight, CircleDot, ClipboardCheck, Database, Fingerprint,
-  Globe2, KeyRound, Layers3, ListChecks, LockKeyhole, Plus, Radar, RefreshCw,
-  ScanLine, Search, Server, Settings2, ShieldAlert, ShieldCheck, CreditCard,
-  Workflow, FileSearch,
+  GitCompareArrows, Globe2, KeyRound, Layers3, ListChecks, LockKeyhole, Pencil, Play, Plus,
+  Radar, RefreshCw, RotateCcw, ScanLine, Search, Server, Settings2, ShieldAlert, ShieldCheck,
+  CreditCard, Workflow, FileSearch, XCircle,
 } from "lucide-react";
 
 const CyberScene = lazy(() => import("./components/CyberScene"));
 
-type View = "overview" | "assets" | "findings" | "remediations" | "controls" | "audit" | "security" | "secrets" | "credentials" | "plans";
+type View = "overview" | "assets" | "jobs" | "findings" | "remediations" | "controls" | "audit" | "security" | "secrets" | "credentials" | "plans";
 type Finding = {
   code: string; title: string; severity: string; description: string;
   recommendation: string; category?: string; confidence?: number;
@@ -29,6 +29,28 @@ type Overview = {
   assessment_count: number; findings_count: number; high_risk_count: number;
   authorized_domains: string[]; asset_count: number; active_asset_count: number;
   open_remediation_count: number;
+  severity_counts?: { critical: number; high: number; medium: number; low: number; info: number };
+  pending_job_count?: number;
+  dead_letter_job_count?: number;
+  expiring_authorization_count?: number;
+};
+type AssessmentJob = {
+  id: string; asset_id?: string | null; target: string; status: string;
+  available_at: string; attempts: number; max_attempts: number; manual_retries: number;
+  worker_id?: string | null; lease_expires_at?: string | null;
+  started_at?: string | null; completed_at?: string | null;
+  assessment_id?: string | null; last_error?: string | null;
+  created_at: string; updated_at: string;
+};
+type DriftFinding = { code: string; title: string; severity: string; category: string };
+type AssetDrift = {
+  asset_id: string; hostname: string; has_baseline: boolean;
+  latest_assessment_id?: string | null; latest_created_at?: string | null;
+  latest_score?: number | null; latest_risk_level?: string | null;
+  previous_assessment_id?: string | null; previous_created_at?: string | null;
+  previous_score?: number | null; previous_risk_level?: string | null;
+  score_delta: number; new_findings: DriftFinding[]; resolved_findings: DriftFinding[];
+  persisting_count: number;
 };
 type Asset = {
   id: string; hostname: string; name: string; owner: string; environment: string;
@@ -112,7 +134,7 @@ type PublicPlanCatalog = {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 const viewLabels: Record<View, string> = {
-  overview: "Command center", assets: "Asset inventory", findings: "Security findings",
+  overview: "Command center", assets: "Asset inventory", jobs: "Job queue", findings: "Security findings",
   remediations: "Remediation queue", controls: "Control coverage",
   audit: "Audit integrity", security: "Threat monitor", secrets: "Secret hygiene", credentials: "API access control",
   plans: "Plans & access",
@@ -121,6 +143,7 @@ const navGroups = [
   { label: "OPERATIONS", items: [
     { id: "overview" as View, label: "Command center", icon: Radar },
     { id: "assets" as View, label: "Asset inventory", icon: Server },
+    { id: "jobs" as View, label: "Job queue", icon: Clock },
     { id: "findings" as View, label: "Findings", icon: ShieldAlert },
     { id: "security" as View, label: "Threat monitor", icon: Radar },
     { id: "remediations" as View, label: "Remediation", icon: ListChecks },
@@ -138,7 +161,7 @@ const navGroups = [
   ]},
 ];
 const viewPermissions: Record<View, string> = {
-  overview: "dashboard.read", assets: "asset.read", findings: "assessment.read",
+  overview: "dashboard.read", assets: "asset.read", jobs: "job.read", findings: "assessment.read",
   remediations: "remediation.read", controls: "controls.read", audit: "audit.read", security: "audit.read",
   secrets: "secrets.scan", credentials: "credential.manage", plans: "plans.read",
 };
@@ -168,6 +191,49 @@ function shortHash(value?: string | null) {
 function isAuthorizationExpired(value: string) {
   return new Date(value).getTime() <= Date.now();
 }
+function isAuthorizationExpiringSoon(value: string, days = 14) {
+  const remaining = new Date(value).getTime() - Date.now();
+  return remaining > 0 && remaining <= days * 86_400_000;
+}
+function toLocalDateTimeInput(value?: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
+  return date.toISOString().slice(0, 16);
+}
+function createIdempotencyKey() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return "sentinel-" + crypto.randomUUID();
+  }
+  return "sentinel-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
+function formatApiErrorDetail(detail: unknown, status: number): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && "msg" in item && typeof item.msg === "string") {
+          const loc = "loc" in item && Array.isArray(item.loc)
+            ? item.loc.filter((part: unknown) => part !== "body").join(".")
+            : "";
+          return loc ? `${loc}: ${item.msg}` : item.msg;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (messages.length) return messages.join("; ");
+  }
+  return "Request failed (" + status + ").";
+}
+function toRequiredIsoDate(value: string, label: string): string {
+  const parsed = new Date(value);
+  if (!value || Number.isNaN(parsed.getTime())) {
+    throw new Error(label + " must be a valid date and time.");
+  }
+  return parsed.toISOString();
+}
 
 export default function App() {
   const [planCatalog, setPlanCatalog] = useState<PublicPlanCatalog | null>(null);
@@ -185,6 +251,15 @@ export default function App() {
   const [toastKind, setToastKind] = useState<"info" | "success" | "error">("info");
   const [overview, setOverview] = useState<Overview | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
+  const [jobs, setJobs] = useState<AssessmentJob[]>([]);
+  const [jobAssetId, setJobAssetId] = useState("");
+  const [jobScheduledFor, setJobScheduledFor] = useState("");
+  const [jobAutoPoll, setJobAutoPoll] = useState(true);
+  const [activeDrift, setActiveDrift] = useState<AssetDrift | null>(null);
+  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
+  const [taskDraft, setTaskDraft] = useState({ assignee: "", due_at: "", notes: "" });
+  const [securitySeverityFilter, setSecuritySeverityFilter] = useState("all");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [remediations, setRemediations] = useState<Remediation[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
@@ -224,13 +299,67 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
+  function clearSessionState() {
+    setConnected(false);
+    setIdentity(null);
+    setOverview(null);
+    setAssets([]);
+    setJobs([]);
+    setActiveDrift(null);
+    setEditingTaskId(null);
+    setAssessments([]);
+    setRemediations([]);
+    setAuditEvents([]);
+    setSecurityEvents([]);
+    setAuditIntegrity(null);
+    setControls([]);
+    setCredentials([]);
+    setCreatedCredential(null);
+    setSecretResult(null);
+    setSecuritySeverityFilter("all");
+  }
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setToast("");
+        setActiveDrift(null);
+        setEditingTaskId(null);
+        setShowAssetForm(false);
+        return;
+      }
+      if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+        if (searchInputRef.current) {
+          event.preventDefault();
+          searchInputRef.current.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const hasInFlightJobs = jobs.some((job) => ["queued", "running", "cancel_requested"].includes(job.status));
+  useEffect(() => {
+    if (!connected || view !== "jobs" || !jobAutoPoll || !hasInFlightJobs) return;
+    const timer = window.setInterval(() => {
+      api<AssessmentJob[]>("/api/v1/assessment-jobs?limit=100")
+        .then((nextJobs) => setJobs(nextJobs))
+        .catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [connected, view, jobAutoPoll, hasInFlightJobs]);
+
   async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
-    headers.set("X-API-Key", apiKey);
+    headers.set("X-API-Key", apiKey.trim());
     if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
     const response = await fetch(API_BASE + path, { ...init, headers });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.detail ?? "Request failed (" + response.status + ").");
+    if (!response.ok) throw new Error(formatApiErrorDetail(payload.detail, response.status));
     return payload as T;
   }
 
@@ -241,6 +370,15 @@ export default function App() {
 
   async function loadCredentials() {
     setCredentials(await api<ApiCredential[]>("/api/v1/credentials"));
+  }
+
+  async function loadJobs() {
+    setJobs(await api<AssessmentJob[]>("/api/v1/assessment-jobs?limit=100"));
+  }
+
+  async function loadSecurityEvents(severity = securitySeverityFilter) {
+    const query = severity === "all" ? "?limit=100" : "?limit=100&severity=" + encodeURIComponent(severity);
+    setSecurityEvents(await api<SecurityEvent[]>("/api/v1/security/events" + query));
   }
 
   async function refreshData(identityOverride?: ApiIdentity) {
@@ -255,37 +393,66 @@ export default function App() {
     ]);
     setOverview(results[0]); setAssets(results[1]); setAssessments(results[2]);
     setRemediations(results[3]); setControls(results[4].controls);
+    if (principal.role === "admin" || principal.permissions.includes("job.read")) {
+      await loadJobs();
+    } else {
+      setJobs([]);
+    }
     if (principal.role === "admin" || principal.permissions.includes("audit.read")) {
+      const severityQuery = securitySeverityFilter === "all"
+        ? "?limit=100"
+        : "?limit=100&severity=" + encodeURIComponent(securitySeverityFilter);
       const [events, integrity, security] = await Promise.all([
         api<AuditEvent[]>("/api/v1/audit?limit=100"),
         api<AuditIntegrity>("/api/v1/audit/integrity"),
-        api<SecurityEvent[]>("/api/v1/security/events?limit=100"),
+        api<SecurityEvent[]>("/api/v1/security/events" + severityQuery),
       ]);
       setAuditEvents(events); setAuditIntegrity(integrity); setSecurityEvents(security);
     } else { setAuditEvents([]); setAuditIntegrity(null); setSecurityEvents([]); }
-    if (principal.role === "admin" || principal.permissions.includes("credential.manage")) await loadCredentials();
+    if (principal.role === "admin" || principal.permissions.includes("credential.manage")) {
+      await loadCredentials();
+    } else {
+      setCredentials([]);
+      setCreatedCredential(null);
+    }
   }
 
-  async function downloadExport(dataset: string) {
+  async function triggerDownload(path: string, filename: string, label: string) {
     await runAction(async () => {
-      const response = await fetch(API_BASE + "/api/v1/exports/" + dataset + ".csv", {
-        headers: { "X-API-Key": apiKey },
+      const response = await fetch(API_BASE + path, {
+        headers: { "X-API-Key": apiKey.trim() },
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail ?? "Export failed (" + response.status + ").");
+        throw new Error(formatApiErrorDetail(payload.detail, response.status));
       }
       const blob = await response.blob();
       const objectUrl = window.URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = objectUrl;
-      anchor.download = "sentinel-" + dataset + ".csv";
+      anchor.download = filename;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      window.URL.revokeObjectURL(objectUrl);
-      notify(dataset.toUpperCase() + " export generated and recorded in the audit journal.", "success");
+      window.setTimeout(() => window.URL.revokeObjectURL(objectUrl), 1000);
+      notify(label + " export generated and recorded in the audit journal.", "success");
     });
+  }
+
+  async function downloadExport(dataset: string) {
+    await triggerDownload("/api/v1/exports/" + dataset + ".csv", "sentinel-" + dataset + ".csv", dataset.toUpperCase() + " CSV");
+  }
+
+  async function downloadSarif(assessmentId?: string) {
+    if (assessmentId) {
+      await triggerDownload(
+        "/api/v1/assessments/" + assessmentId + "/sarif",
+        "sentinel-assessment-" + assessmentId.slice(0, 12) + ".sarif.json",
+        "SARIF 2.1.0",
+      );
+      return;
+    }
+    await triggerDownload("/api/v1/exports/findings.sarif", "sentinel-findings.sarif.json", "SARIF 2.1.0");
   }
 
   async function connect() {
@@ -294,6 +461,7 @@ export default function App() {
       return;
     }
     setBusy(true);
+    setCreatedCredential(null);
     try {
       const principal = await api<ApiIdentity>("/api/v1/me");
       setIdentity(principal);
@@ -302,7 +470,7 @@ export default function App() {
       setView("overview");
       notify("Authenticated as " + principal.role.replace("_", " ") + ". Role-authorized live data loaded.", "success");
     } catch (error) {
-      setConnected(false);
+      clearSessionState();
       notify(error instanceof Error ? error.message : "Could not connect to the API.", "error");
     } finally {
       setBusy(false);
@@ -324,7 +492,10 @@ export default function App() {
         body: JSON.stringify({
           ...assetDraft,
           criticality: Number(assetDraft.criticality),
-          authorization_expires_at: new Date(assetDraft.authorization_expires_at).toISOString(),
+          authorization_expires_at: toRequiredIsoDate(
+            assetDraft.authorization_expires_at,
+            "Authorization expiry",
+          ),
           tags: assetDraft.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
         }),
       });
@@ -373,6 +544,90 @@ export default function App() {
     });
   }
 
+  async function updateAssetStatus(asset: Asset, nextStatus: string) {
+    await runAction(async () => {
+      await api<Asset>("/api/v1/assets/" + asset.id, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      await refreshData();
+      notify(asset.hostname + " status updated to " + nextStatus + ".", "success");
+    });
+  }
+
+  async function inspectAssetDrift(asset: Asset) {
+    await runAction(async () => {
+      const drift = await api<AssetDrift>("/api/v1/assets/" + asset.id + "/drift");
+      setActiveDrift(drift);
+      setView("assets");
+    });
+  }
+
+  async function enqueueAssessmentJobForAsset(assetId: string, scheduledFor?: string) {
+    await runAction(async () => {
+      const body: Record<string, string> = { asset_id: assetId };
+      if (scheduledFor) {
+        body.scheduled_for = toRequiredIsoDate(scheduledFor, "Scheduled run time");
+      }
+      const queued = await api<AssessmentJob>("/api/v1/assessment-jobs", {
+        method: "POST",
+        headers: { "Idempotency-Key": createIdempotencyKey() },
+        body: JSON.stringify(body),
+      });
+      await refreshData();
+      setJobScheduledFor("");
+      setView("jobs");
+      notify("Background assessment queued for " + queued.target + " (Job " + queued.id.slice(0, 8) + ").", "success");
+    });
+  }
+
+  async function submitJobForm(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!jobAssetId) return;
+    await enqueueAssessmentJobForAsset(jobAssetId, jobScheduledFor || undefined);
+  }
+
+  async function cancelJob(job: AssessmentJob) {
+    await runAction(async () => {
+      const updated = await api<AssessmentJob>("/api/v1/assessment-jobs/" + job.id + "/cancel", { method: "POST" });
+      await refreshData();
+      notify("Job " + job.id.slice(0, 8) + " moved to " + updated.status.replace("_", " ") + ".", "success");
+    });
+  }
+
+  async function retryJob(job: AssessmentJob) {
+    await runAction(async () => {
+      await api<AssessmentJob>("/api/v1/assessment-jobs/" + job.id + "/retry", { method: "POST" });
+      await refreshData();
+      notify("Job " + job.id.slice(0, 8) + " re-queued for execution.", "success");
+    });
+  }
+
+  function startEditingTask(task: Remediation) {
+    setEditingTaskId(task.id);
+    setTaskDraft({
+      assignee: task.assignee || "",
+      due_at: toLocalDateTimeInput(task.due_at),
+      notes: task.notes || "",
+    });
+  }
+
+  async function saveRemediationDetails(task: Remediation) {
+    await runAction(async () => {
+      await api<Remediation>("/api/v1/remediations/" + task.id, {
+        method: "PATCH",
+        body: JSON.stringify({
+          assignee: taskDraft.assignee.trim(),
+          due_at: taskDraft.due_at ? toRequiredIsoDate(taskDraft.due_at, "Due date") : null,
+          notes: taskDraft.notes,
+        }),
+      });
+      setEditingTaskId(null);
+      await refreshData();
+      notify("Updated details for " + task.finding_code + ".", "success");
+    });
+  }
+
   async function updateRemediation(task: Remediation, nextStatus: string) {
     await runAction(async () => {
       await api<Remediation>("/api/v1/remediations/" + task.id, {
@@ -401,7 +656,7 @@ export default function App() {
       const created = await api<CreatedCredential>("/api/v1/credentials", {
         method: "POST", body: JSON.stringify({
           label: credentialDraft.label, role: credentialDraft.role,
-          expires_at: new Date(credentialDraft.expires_at).toISOString(),
+          expires_at: toRequiredIsoDate(credentialDraft.expires_at, "Credential expiry"),
         }),
       });
       setCreatedCredential(created); setCredentialDraft({ label: "Service integration", role: "analyst", expires_at: localDateTimeAfterDays(90) });
@@ -420,8 +675,12 @@ export default function App() {
 
   async function copyCreatedSecret() {
     if (!createdCredential) return;
-    await navigator.clipboard.writeText(createdCredential.secret);
-    notify("New API secret copied to clipboard. Store it in your secret manager.", "success");
+    try {
+      await navigator.clipboard.writeText(createdCredential.secret);
+      notify("New API secret copied to clipboard. Store it in your secret manager.", "success");
+    } catch {
+      notify("Clipboard copy was blocked by the browser. Copy the secret manually.", "error");
+    }
   }
 
   const allFindings = useMemo(() => assessments.flatMap((assessment) =>
@@ -435,7 +694,7 @@ export default function App() {
   ), [assessments]);
 
   const visibleFindings = allFindings.filter((finding) =>
-    (severityFilter === "all" || finding.severity === severityFilter) &&
+    (severityFilter === "all" || severityClass(finding.severity) === severityFilter) &&
     (finding.title + " " + finding.code + " " + finding.target).toLowerCase().includes(search.toLowerCase()),
   );
   const visibleAssets = assets.filter((asset) =>
@@ -443,7 +702,8 @@ export default function App() {
       .toLowerCase().includes(search.toLowerCase()),
   );
   const resolvedCount = remediations.filter((task) => task.status === "resolved").length;
-  const activeCount = assets.filter((asset) => asset.status === "active").length;
+  const activeCount = overview?.active_asset_count ?? assets.filter((asset) => asset.status === "active").length;
+  const roleInitials = (identity?.role ?? "SA").slice(0, 2).toUpperCase();
   const latest = assessments[0];
   const environmentLabel = assets.some((asset) => asset.environment === "production") ? "PRODUCTION SCOPE" : "LOCAL WORKSPACE";
   const can = (permission: string) => identity?.role === "admin" || Boolean(identity?.permissions.includes(permission));
@@ -464,9 +724,10 @@ export default function App() {
               {group.items.map((item) => {
                 const Icon = item.icon;
                 return (
-                  <button key={item.id} className={"nav-item " + (view === item.id ? "active" : "")} onClick={() => { setView(item.id); if (item.id === "credentials") runAction(loadCredentials); }}>
+                  <button key={item.id} className={"nav-item " + (view === item.id ? "active" : "")} onClick={() => { setView(item.id); setSearch(""); if (item.id === "credentials") runAction(loadCredentials); if (item.id === "jobs") runAction(loadJobs); }}>
                     <Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>
                     {item.id === "remediations" && remediations.some((task) => ["open", "in_progress"].includes(task.status)) && <i className="nav-indicator" />}
+                    {item.id === "jobs" && hasInFlightJobs && <i className="nav-indicator" />}
                   </button>
                 );
               })}
@@ -479,7 +740,7 @@ export default function App() {
             <p>Assessments are restricted to explicitly allowlisted hostnames with active asset authorization.</p>
             <div className="security-card-state"><CheckCircle2 size={12} /> ENFORCED BY API</div>
           </div>
-          <div className="profile-row"><div className="profile-avatar">{(identity?.role ?? "SA").slice(0, 2).toUpperCase()}</div><div className="profile-copy"><b>{identity ? identity.role.replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()) : "Security Operator"}</b><span>{identity ? identity.credential_source + " credential · " + identity.credential_id.slice(0, 12) : "API identity not connected"}</span></div><Settings2 size={15} /></div>
+          <div className="profile-row"><div className="profile-avatar">{roleInitials}</div><div className="profile-copy"><b>{identity ? identity.role.replace("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase()) : "Security Operator"}</b><span>{identity ? identity.credential_source + " credential · " + identity.credential_id.slice(0, 12) : "API identity not connected"}</span></div><Settings2 size={15} /></div>
         </div>
       </aside>
 
@@ -491,7 +752,7 @@ export default function App() {
             <div className="topbar-divider" />
             <button className="top-icon-button" aria-label="Refresh" onClick={() => connected && runAction(refreshData)} disabled={!connected || busy}><RefreshCw size={15} /></button>
             <button className="top-icon-button" aria-label="Notifications" onClick={() => notify("No notification service is configured in this release.")}><Bell size={15} /></button>
-            <div className="top-profile">SA</div>
+            <div className="top-profile">{roleInitials}</div>
           </div>
         </header>
 
@@ -558,11 +819,33 @@ export default function App() {
               {view === "overview" && (
                 <>
                   <section className="metric-grid">
-                    <Metric icon={<Server size={17} />} label="REGISTERED ASSETS" value={overview?.asset_count ?? 0} foot={String(activeCount) + " active in inventory"} tone="cyan" />
-                    <Metric icon={<Radar size={17} />} label="ASSESSMENTS" value={overview?.assessment_count ?? 0} foot="Recorded posture reviews" tone="blue" />
-                    <Metric icon={<ShieldAlert size={17} />} label="HIGH-RISK REVIEWS" value={overview?.high_risk_count ?? 0} foot="High and critical assessment records" tone="amber" />
+                    <Metric icon={<Server size={17} />} label="REGISTERED ASSETS" value={overview?.asset_count ?? 0} foot={String(activeCount) + " active" + ((overview?.expiring_authorization_count ?? 0) > 0 ? " · " + overview?.expiring_authorization_count + " expiring soon" : " in inventory")} tone="cyan" />
+                    <Metric icon={<Radar size={17} />} label="ASSESSMENTS" value={overview?.assessment_count ?? 0} foot={String(overview?.pending_job_count ?? 0) + " queued · " + String(overview?.dead_letter_job_count ?? 0) + " DLQ"} tone="blue" />
+                    <Metric icon={<ShieldAlert size={17} />} label="HIGH-RISK REVIEWS" value={overview?.high_risk_count ?? 0} foot={String(overview?.findings_count ?? allFindings.length) + " total findings recorded"} tone="amber" />
                     <Metric icon={<ListChecks size={17} />} label="OPEN REMEDIATIONS" value={overview?.open_remediation_count ?? 0} foot={String(resolvedCount) + " tasks resolved"} tone="green" />
                   </section>
+                  {overview?.severity_counts && (overview.findings_count > 0) && (
+                    <section className="panel severity-strip-panel">
+                      <div className="severity-strip-head">
+                        <span>FINDING SEVERITY DISTRIBUTION</span>
+                        <div className="severity-strip-legend">
+                          {(["critical", "high", "medium", "low", "info"] as const).map((lvl) => (
+                            <span key={lvl} className={"sev-legend-item " + lvl}>
+                              <i /> {lvl.toUpperCase()} <b>{overview.severity_counts?.[lvl] ?? 0}</b>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="severity-bar" role="img" aria-label="Findings severity distribution">
+                        {(["critical", "high", "medium", "low", "info"] as const).map((lvl) => {
+                          const count = overview.severity_counts?.[lvl] ?? 0;
+                          if (!count) return null;
+                          const pct = (count / Math.max(1, overview.findings_count)) * 100;
+                          return <div key={lvl} className={"severity-bar-seg " + lvl} style={{ width: pct.toFixed(2) + "%" }} title={lvl.toUpperCase() + ": " + count} />;
+                        })}
+                      </div>
+                    </section>
+                  )}
                   <section className="overview-grid">
                     <div className="panel scan-panel">
                       <PanelHeading eyebrow="SAFE ASSESSMENT ENGINE" title="Run a domain review" icon={<ScanLine size={15} />} />
@@ -580,17 +863,29 @@ export default function App() {
                         <>
                           <div className="risk-main"><div className={"risk-gauge " + severityClass(latest.risk_level)} style={{ "--risk": String(latest.score) + "%" } as CSSProperties}><div><b>{latest.score}</b><small>/100</small></div></div><div className="risk-summary"><span>OVERALL ASSESSMENT</span><strong className={severityClass(latest.risk_level)}>{latest.risk_level.toUpperCase()}</strong><b>{latest.target}</b><small>{dateTimeLabel(latest.created_at)}</small></div></div>
                           <div className="risk-explanation"><span>SCORING MODEL</span><b>{latest.evidence?.risk_explanation?.model ?? "Explainable risk v2"}</b><span>UNIQUE FINDINGS</span><b>{latest.evidence?.risk_explanation?.unique_findings ?? latest.findings.length}</b></div>
+                          {(latest.evidence?.risk_explanation?.drivers?.length ?? 0) > 0 && (
+                            <div className="risk-drivers">
+                              <span className="risk-drivers-title">TOP RISK DRIVERS</span>
+                              {latest.evidence.risk_explanation?.drivers?.slice(0, 3).map((driver) => (
+                                <div className="risk-driver-row" key={driver.code}>
+                                  <code>{driver.code}</code>
+                                  <span className={"severity-chip " + severityClass(driver.severity)}>{driver.severity}</span>
+                                  <b>+{driver.weighted_points}</b>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </>
                       ) : <EmptyState icon={<Radar size={23} />} title="No assessment history" text="Register an asset and run its first authorized posture review." />}
                     </div>
                   </section>
                   <section className="panel">
                     <div className="section-title-row"><PanelHeading eyebrow="ASSET GOVERNANCE" title="Recently registered assets" icon={<Server size={15} />} /><button className="link-button" onClick={() => setView("assets")}>VIEW INVENTORY <ArrowUpRight size={13} /></button></div>
-                    {assets.length ? <AssetTable rows={assets.slice(0, 5)} onAssess={assessAsset} busy={busy || !can("assessment.run")} /> : <EmptyState icon={<Database size={22} />} title="Your inventory is empty" text="Add an authorized domain with an owner and an expiry-dated authorization record." action={can("asset.write") ? <button className="button-small" onClick={() => { setView("assets"); setShowAssetForm(true); }}><Plus size={13} /> REGISTER FIRST ASSET</button> : undefined} />}
+                    {assets.length ? <AssetTable rows={assets.slice(0, 5)} onAssess={assessAsset} onQueue={can("job.enqueue") ? (asset) => enqueueAssessmentJobForAsset(asset.id) : undefined} onDrift={inspectAssetDrift} busy={busy || !can("assessment.run")} queueBusy={busy || !can("job.enqueue")} /> : <EmptyState icon={<Database size={22} />} title="Your inventory is empty" text="Add an authorized domain with an owner and an expiry-dated authorization record." action={can("asset.write") ? <button className="button-small" onClick={() => { setView("assets"); setShowAssetForm(true); }}><Plus size={13} /> REGISTER FIRST ASSET</button> : undefined} />}
                   </section>
                   <section className="bottom-grid">
                     <div className="panel"><PanelHeading eyebrow="PRIORITY QUEUE" title="Open remediation" icon={<ClipboardCheck size={15} />} />{remediations.filter((task) => ["open", "in_progress"].includes(task.status)).slice(0, 4).map((task) => <RemediationMini key={task.id} task={task} />)}{!remediations.some((task) => ["open", "in_progress"].includes(task.status)) && <EmptyState title="No open tasks" text="Create a task from a security finding to start tracking remediation." />}</div>
-                    <div className="panel"><PanelHeading eyebrow="AUDIT ASSURANCE" title="Evidence integrity" icon={<Fingerprint size={15} />} /><div className={"integrity-summary " + (auditIntegrity?.integrity_valid ? "good" : "bad")}><div>{auditIntegrity?.integrity_valid ? <ShieldCheck size={23} /> : <AlertTriangle size={23} />}</div><strong>{auditIntegrity?.verification_status === "verified" ? "CHAIN VERIFIED" : auditIntegrity?.verification_status === "incomplete_legacy" ? "LEGACY EVENTS — INCOMPLETE" : auditIntegrity?.verification_status === "empty" ? "NO AUDIT EVENTS" : "CHAIN NEEDS REVIEW"}</strong><b>{auditIntegrity?.sealed_events ?? 0} sealed events</b></div><p className="integrity-copy">{auditIntegrity?.legacy_unsealed_events ?? 0} legacy events pre-date hash chaining. Hash chaining is tamper-evident, not immutable storage.</p><button className="link-button" onClick={() => setView("audit")}>INSPECT AUDIT <ArrowUpRight size={13} /></button></div>
+                    <div className="panel"><PanelHeading eyebrow="AUDIT ASSURANCE" title="Evidence integrity" icon={<Fingerprint size={15} />} />{can("audit.read") ? (<><div className={"integrity-summary " + (auditIntegrity?.integrity_valid ? "good" : "bad")}><div>{auditIntegrity?.integrity_valid ? <ShieldCheck size={23} /> : <AlertTriangle size={23} />}</div><strong>{auditIntegrity?.verification_status === "verified" ? "CHAIN VERIFIED" : auditIntegrity?.verification_status === "incomplete_legacy" ? "LEGACY EVENTS — INCOMPLETE" : auditIntegrity?.verification_status === "empty" ? "NO AUDIT EVENTS" : "CHAIN NEEDS REVIEW"}</strong><b>{auditIntegrity?.sealed_events ?? 0} sealed events</b></div><p className="integrity-copy">{auditIntegrity?.legacy_unsealed_events ?? 0} legacy events pre-date hash chaining. Hash chaining is tamper-evident, not immutable storage.</p><button className="link-button" onClick={() => setView("audit")}>INSPECT AUDIT <ArrowUpRight size={13} /></button></>) : (<EmptyState icon={<LockKeyhole size={22} />} title="Audit access restricted" text="Your current API credential does not include audit.read permission." />)}</div>
                   </section>
                 </>
               )}
@@ -598,7 +893,7 @@ export default function App() {
               {view === "assets" && (
                 <section className="panel page-panel">
                   <div className="section-title-row"><PanelHeading eyebrow="AUTHORIZED ASSET REGISTER" title="Inventory and authorization" icon={<Server size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("assets")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}{can("asset.write") && <button className="button-small" onClick={() => setShowAssetForm(!showAssetForm)}><Plus size={14} /> {showAssetForm ? "CLOSE FORM" : "REGISTER ASSET"}</button>}</div></div>
-                  <div className="page-toolbar"><div className="search-box"><Search size={14} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search hostname, owner or environment" /></div><span className="data-count">{visibleAssets.length} ASSETS</span></div>
+                  <div className="page-toolbar"><div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search hostname, owner or environment (press /)" /></div><span className="data-count">{visibleAssets.length} ASSETS</span></div>
                   {can("asset.write") && showAssetForm && <form className="asset-form" onSubmit={registerAsset}>
                     <div className="form-heading"><div><span>NEW AUTHORIZED ASSET</span><b>Register a managed hostname</b></div><span className="form-secure"><LockKeyhole size={12} /> SCOPE CHECKED</span></div>
                     <div className="form-grid">
@@ -613,14 +908,108 @@ export default function App() {
                     </div>
                     <div className="form-footer"><p>Only domains inside the server-side allowlist can be registered. Expired authorization blocks the asset assessment endpoint.</p><button className="button-connect" disabled={busy}><ShieldCheck size={14} /> SAVE AUTHORIZATION RECORD</button></div>
                   </form>}
-                  {visibleAssets.length ? <AssetTable rows={visibleAssets} onAssess={assessAsset} busy={busy || !can("assessment.run")} /> : <EmptyState icon={<Database size={23} />} title="No matching assets" text="Register an authorized hostname to create its ownership and approval record." />}
+                  {activeDrift && (
+                    <div className="drift-panel">
+                      <div className="section-title-row">
+                        <div className="drift-title"><GitCompareArrows size={15} /><div><span>POSTURE DRIFT ANALYSIS</span><b>{activeDrift.hostname}</b></div></div>
+                        <button className="link-button" onClick={() => setActiveDrift(null)}>CLOSE</button>
+                      </div>
+                      {activeDrift.has_baseline ? (
+                        <>
+                          <div className="audit-metrics">
+                            <SummaryTile label="PREVIOUS SCORE" value={activeDrift.previous_score ?? 0} />
+                            <SummaryTile label="LATEST SCORE" value={activeDrift.latest_score ?? 0} />
+                            <SummaryTile label="NEW FINDINGS" value={activeDrift.new_findings.length} />
+                            <SummaryTile label="RESOLVED" value={activeDrift.resolved_findings.length} />
+                          </div>
+                          <div className="drift-delta-line">
+                            <span className={"drift-delta-chip " + (activeDrift.score_delta > 0 ? "worse" : activeDrift.score_delta < 0 ? "better" : "flat")}>
+                              Score delta: {activeDrift.score_delta > 0 ? "+" : ""}{activeDrift.score_delta}
+                            </span>
+                            <small>{activeDrift.persisting_count} persisting · {dateTimeLabel(activeDrift.previous_created_at)} → {dateTimeLabel(activeDrift.latest_created_at)}</small>
+                          </div>
+                          <div className="drift-columns">
+                            <div>
+                              <b>New findings ({activeDrift.new_findings.length})</b>
+                              {activeDrift.new_findings.length ? activeDrift.new_findings.map((item) => <div className="drift-item" key={item.code}><code>{item.code}</code><span className={"severity-chip " + severityClass(item.severity)}>{item.severity}</span></div>) : <small>No regressions detected.</small>}
+                            </div>
+                            <div>
+                              <b>Resolved findings ({activeDrift.resolved_findings.length})</b>
+                              {activeDrift.resolved_findings.length ? activeDrift.resolved_findings.map((item) => <div className="drift-item resolved" key={item.code}><code>{item.code}</code><span className={"severity-chip " + severityClass(item.severity)}>{item.severity}</span></div>) : <small>No findings resolved since last review.</small>}
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="panel-intro">At least two retained assessments are required for posture drift comparison. Latest score: {activeDrift.latest_score ?? "none yet"}.</p>
+                      )}
+                    </div>
+                  )}
+                  {visibleAssets.length ? <AssetTable rows={visibleAssets} onAssess={assessAsset} onQueue={can("job.enqueue") ? (asset) => enqueueAssessmentJobForAsset(asset.id) : undefined} onDrift={inspectAssetDrift} onStatusChange={can("asset.write") ? updateAssetStatus : undefined} busy={busy || !can("assessment.run")} queueBusy={busy || !can("job.enqueue")} /> : <EmptyState icon={<Database size={23} />} title="No matching assets" text="Register an authorized hostname to create its ownership and approval record." />}
+                </section>
+              )}
+
+              {view === "jobs" && can("job.read") && (
+                <section className="panel page-panel">
+                  <div className="section-title-row">
+                    <PanelHeading eyebrow="DURABLE ASYNC EXECUTION" title="Assessment job queue" icon={<Clock size={15} />} />
+                    <div className="header-actions">
+                      <label className="poll-toggle"><input type="checkbox" checked={jobAutoPoll} onChange={(event) => setJobAutoPoll(event.target.checked)} /> AUTO-POLL (5s)</label>
+                      <button className="link-button" onClick={() => runAction(loadJobs)} disabled={busy}><RefreshCw size={13} /> REFRESH QUEUE</button>
+                    </div>
+                  </div>
+                  <p className="panel-intro">Queue passive posture assessments asynchronously with automatic idempotency keys, worker lease tracking, retry backoff, and cancellation controls.</p>
+                  <div className="remediation-summary">
+                    <SummaryTile label="QUEUED" value={jobs.filter((job) => job.status === "queued").length} />
+                    <SummaryTile label="RUNNING" value={jobs.filter((job) => ["running", "cancel_requested"].includes(job.status)).length} />
+                    <SummaryTile label="SUCCEEDED" value={jobs.filter((job) => job.status === "succeeded").length} />
+                    <SummaryTile label="FAILED / DLQ" value={jobs.filter((job) => ["failed", "dead_letter"].includes(job.status)).length} />
+                  </div>
+                  {can("job.enqueue") && (
+                    <form className="job-enqueue-form" onSubmit={submitJobForm}>
+                      <label className="field-label">AUTHORIZED ASSET
+                        <select value={jobAssetId} onChange={(event) => setJobAssetId(event.target.value)} required>
+                          <option value="">Select an active asset…</option>
+                          {assets.filter((asset) => asset.status === "active" && !isAuthorizationExpired(asset.authorization_expires_at)).map((asset) => (
+                            <option key={asset.id} value={asset.id}>{asset.hostname} ({asset.name})</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field-label">SCHEDULED FOR (OPTIONAL)
+                        <input type="datetime-local" value={jobScheduledFor} onChange={(event) => setJobScheduledFor(event.target.value)} />
+                      </label>
+                      <button className="button-connect" type="submit" disabled={busy || !jobAssetId}><Play size={13} /> ENQUEUE JOB</button>
+                    </form>
+                  )}
+                  {jobs.length ? (
+                    <div className="table-wrap"><table className="data-table"><thead><tr><th>TARGET / JOB</th><th>STATUS</th><th>ATTEMPTS</th><th>SCHEDULED</th><th>COMPLETED</th><th>LAST ERROR</th><th /></tr></thead><tbody>{jobs.map((job) => {
+                      const canCancel = can("job.manage") && ["queued", "running"].includes(job.status);
+                      const canRetry = can("job.manage") && ["failed", "dead_letter"].includes(job.status);
+                      return (
+                        <tr key={job.id}>
+                          <td><b>{job.target}</b><br /><code>{job.id.slice(0, 12)}</code></td>
+                          <td><span className={"job-status-chip " + job.status}>{job.status.replace("_", " ").toUpperCase()}</span></td>
+                          <td>{job.attempts} / {job.max_attempts}{job.manual_retries > 0 ? " (+" + job.manual_retries + ")" : ""}</td>
+                          <td>{dateTimeLabel(job.available_at)}</td>
+                          <td>{dateTimeLabel(job.completed_at)}</td>
+                          <td><small className="job-error-text">{job.last_error || "—"}</small></td>
+                          <td>
+                            <div className="table-action-group">
+                              {canCancel && <button className="table-action" disabled={busy} onClick={() => cancelJob(job)}><XCircle size={12} /> CANCEL</button>}
+                              {canRetry && <button className="table-action" disabled={busy} onClick={() => retryJob(job)}><RotateCcw size={12} /> RETRY</button>}
+                              {job.assessment_id && can("export.read") && <button className="table-action" disabled={busy} onClick={() => downloadSarif(job.assessment_id || undefined)}><Download size={12} /> SARIF</button>}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}</tbody></table></div>
+                  ) : <EmptyState icon={<Clock size={23} />} title="No queued assessment jobs" text="Enqueue an authorized asset above to schedule a durable background posture review." />}
                 </section>
               )}
 
               {view === "findings" && (
                 <section className="panel page-panel">
-                  <div className="section-title-row"><PanelHeading eyebrow="EVIDENCE & RISK" title="Findings register" icon={<ShieldAlert size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("findings")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<span className="data-count">{visibleFindings.length} MATCHING FINDINGS</span></div></div>
-                  <div className="page-toolbar"><div className="search-box"><Search size={14} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search code, target or finding" /></div><select className="toolbar-select" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Informational</option></select></div>
+                  <div className="section-title-row"><PanelHeading eyebrow="EVIDENCE & RISK" title="Findings register" icon={<ShieldAlert size={15} />} /><div className="header-actions">{can("export.read") && <><button className="link-button" onClick={() => downloadSarif()} disabled={busy}><Download size={13} /> EXPORT SARIF</button><button className="link-button" onClick={() => downloadExport("findings")} disabled={busy}><Download size={13} /> EXPORT CSV</button></>}<span className="data-count">{visibleFindings.length} MATCHING FINDINGS</span></div></div>
+                  <div className="page-toolbar"><div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search code, target or finding (press /)" /></div><select className="toolbar-select" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Informational</option></select></div>
                   {visibleFindings.length ? <div className="finding-list">{visibleFindings.map((finding, index) => {
                     const exists = remediations.some((task) => task.assessment_id === finding.assessmentId && task.finding_code === finding.code);
                     return <div className="finding-card" key={finding.assessmentId + finding.code + index}><div className={"finding-severity " + severityClass(finding.severity)}><AlertTriangle size={15} /></div><div className="finding-body"><div className="finding-meta"><code>{finding.code}</code><span>{finding.category ?? "security"}</span><span>{dateLabel(finding.createdAt)}</span></div><b>{finding.title}</b><p>{finding.description}</p><div className="finding-remediation"><b>RECOMMENDATION</b><span>{finding.recommendation}</span></div><small>{finding.target} · Confidence {Math.round((finding.confidence ?? 1) * 100)}%</small></div><div className="finding-actions"><span className={"severity-chip " + severityClass(finding.severity)}>{finding.severity}</span><button className="button-small" disabled={!can("remediation.write") || busy || exists} onClick={() => createRemediation(finding.assessmentId, finding.code)}><Plus size={13} /> {exists ? "TASK EXISTS" : "CREATE TASK"}</button></div></div>;
@@ -632,7 +1021,34 @@ export default function App() {
                 <section className="panel page-panel">
                   <div className="section-title-row"><PanelHeading eyebrow="REMEDIATION LIFECYCLE" title="Action and ownership queue" icon={<Workflow size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("remediations")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<span className="data-count">{remediations.length} TRACKED TASKS</span></div></div>
                   <div className="remediation-summary"><SummaryTile label="OPEN" value={remediations.filter((task) => task.status === "open").length} /><SummaryTile label="IN PROGRESS" value={remediations.filter((task) => task.status === "in_progress").length} /><SummaryTile label="RESOLVED" value={resolvedCount} /><SummaryTile label="ACCEPTED" value={remediations.filter((task) => task.status === "accepted").length} /></div>
-                  {remediations.length ? <div className="task-list">{remediations.map((task) => <div className="task-row" key={task.id}><div className={"task-severity " + severityClass(task.severity)}><ClipboardCheck size={16} /></div><div className="task-main"><div><code>{task.finding_code}</code><span className={"severity-chip " + severityClass(task.severity)}>{task.severity}</span></div><b>{task.title}</b><p>{task.assignee || "Unassigned"} · Due {dateLabel(task.due_at)} · Task {task.id.slice(0, 8)}</p></div><select className="task-status" value={task.status} onChange={(event) => updateRemediation(task, event.target.value)} disabled={!can("remediation.write") || busy}><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select></div>)}</div> : <EmptyState icon={<ListChecks size={23} />} title="The remediation queue is empty" text="Open the Findings view and create tasks from findings you want to assign and track." />}
+                  {remediations.length ? <div className="task-list">{remediations.map((task) => (
+                    <div className="task-card-wrap" key={task.id}>
+                      <div className="task-row">
+                        <div className={"task-severity " + severityClass(task.severity)}><ClipboardCheck size={16} /></div>
+                        <div className="task-main">
+                          <div><code>{task.finding_code}</code><span className={"severity-chip " + severityClass(task.severity)}>{task.severity}</span></div>
+                          <b>{task.title}</b>
+                          <p>{task.assignee || "Unassigned"} · Due {dateLabel(task.due_at)} · Task {task.id.slice(0, 8)}</p>
+                          {task.notes && editingTaskId !== task.id && <small className="task-notes-preview">{task.notes}</small>}
+                        </div>
+                        <div className="task-controls">
+                          {can("remediation.write") && <button className="table-action" type="button" disabled={busy} onClick={() => editingTaskId === task.id ? setEditingTaskId(null) : startEditingTask(task)}><Pencil size={12} /> {editingTaskId === task.id ? "CLOSE" : "EDIT"}</button>}
+                          <select className="task-status" value={task.status} onChange={(event) => updateRemediation(task, event.target.value)} disabled={!can("remediation.write") || busy}><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select>
+                        </div>
+                      </div>
+                      {editingTaskId === task.id && can("remediation.write") && (
+                        <div className="task-edit-drawer">
+                          <label className="field-label">ASSIGNEE<input value={taskDraft.assignee} onChange={(event) => setTaskDraft({ ...taskDraft, assignee: event.target.value })} placeholder="Platform Security" maxLength={120} /></label>
+                          <label className="field-label">DUE DATE (LEAVE EMPTY TO CLEAR)<input type="datetime-local" value={taskDraft.due_at} onChange={(event) => setTaskDraft({ ...taskDraft, due_at: event.target.value })} /></label>
+                          <label className="field-label task-notes-field">REMEDIATION NOTES<textarea rows={2} value={taskDraft.notes} onChange={(event) => setTaskDraft({ ...taskDraft, notes: event.target.value })} placeholder="Ticket reference, rollout plan or verification evidence…" maxLength={4000} /></label>
+                          <div className="task-edit-actions">
+                            <button className="link-button" type="button" onClick={() => setTaskDraft({ ...taskDraft, due_at: "" })} disabled={busy || !taskDraft.due_at}>CLEAR DUE DATE</button>
+                            <button className="button-small" type="button" onClick={() => saveRemediationDetails(task)} disabled={busy}><CheckCircle2 size={13} /> SAVE DETAILS</button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}</div> : <EmptyState icon={<ListChecks size={23} />} title="The remediation queue is empty" text="Open the Findings view and create tasks from findings you want to assign and track." />}
                 </section>
               )}
 
@@ -644,15 +1060,15 @@ export default function App() {
                 </section>
               )}
 
-              {view === "audit" && (
+              {view === "audit" && can("audit.read") && (
                 <section className="panel page-panel">
-                  <div className="section-title-row"><PanelHeading eyebrow="TAMPER-EVIDENT TRACEABILITY" title="Audit chain and event journal" icon={<Fingerprint size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("audit")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<button className="link-button" onClick={() => runAction(refreshData)}><RefreshCw size={13} /> VERIFY AGAIN</button></div></div>
+                  <div className="section-title-row"><PanelHeading eyebrow="TAMPER-EVIDENT TRACEABILITY" title="Audit chain and event journal" icon={<Fingerprint size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("audit")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<button className="link-button" onClick={() => runAction(refreshData)} disabled={busy}><RefreshCw size={13} /> VERIFY AGAIN</button></div></div>
                   <div className="audit-banner">
                     <div className={"audit-seal " + (auditIntegrity?.integrity_valid ? "verified" : "warning")}>{auditIntegrity?.integrity_valid ? <ShieldCheck size={26} /> : <AlertTriangle size={26} />}</div>
                     <div className="audit-banner-copy"><span>CHAIN VERIFICATION RESULT</span><b>{auditIntegrity?.integrity_valid ? "NO HASH-CHAIN MISMATCH DETECTED" : "AUDIT CHAIN REQUIRES REVIEW"}</b><small>{auditIntegrity?.assurance_note}</small></div>
                   </div>
                   <div className="audit-metrics"><SummaryTile label="TOTAL EVENTS" value={auditIntegrity?.total_events ?? 0} /><SummaryTile label="SEALED EVENTS" value={auditIntegrity?.sealed_events ?? 0} /><SummaryTile label="LEGACY UNSEALED" value={auditIntegrity?.legacy_unsealed_events ?? 0} /><SummaryTile label="INTEGRITY ERRORS" value={auditIntegrity?.errors.length ?? 0} /></div>
-                  {auditIntegrity?.errors.map((error) => <div className="audit-error" key={error}><AlertTriangle size={13} />{error}</div>)}
+                  {auditIntegrity?.errors.map((error, index) => <div className="audit-error" key={index + "-" + error}><AlertTriangle size={13} />{error}</div>)}
                   <div className="audit-event-list">{auditEvents.map((event) => <div className="audit-event" key={event.id}><div className="event-mark"><Activity size={14} /></div><div className="event-body"><b>#{event.sequence_no ?? "LEGACY"} · {event.event_type}</b><span>{event.subject || "System event"} · {event.details}</span><small>{dateTimeLabel(event.created_at)}</small></div><div className="event-hash"><span>{shortHash(event.event_hash)}</span><small>{event.event_hash ? "HASH SEALED" : "LEGACY RECORD"}</small></div></div>)}</div>
                 </section>
               )}
@@ -662,8 +1078,16 @@ export default function App() {
                   <div className="section-title-row">
                     <PanelHeading eyebrow="RUNTIME INTRUSION MONITOR" title="Security event stream" icon={<Radar size={15} />} />
                     <div className="header-actions">
+                      <select className="toolbar-select" aria-label="Filter security event severity" value={securitySeverityFilter} onChange={(event) => { const next = event.target.value; setSecuritySeverityFilter(next); runAction(() => loadSecurityEvents(next)); }} disabled={busy}>
+                        <option value="all">All severities</option>
+                        <option value="critical">Critical</option>
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low</option>
+                      </select>
+                      {can("export.read") && <button className="link-button" onClick={() => downloadExport("security")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}
                       <span className="data-count">{securityEvents.length} RECENT SIGNALS</span>
-                      <button className="link-button" onClick={() => runAction(refreshData)} disabled={busy}><RefreshCw size={13} /> REFRESH EVENTS</button>
+                      <button className="link-button" onClick={() => runAction(() => loadSecurityEvents())} disabled={busy}><RefreshCw size={13} /> REFRESH EVENTS</button>
                     </div>
                   </div>
                   <p className="panel-intro">Defensive telemetry from requests reaching this SENTINEL deployment: decoy-path probes, API authentication failures, brute-force thresholds and rate-limit signals. Entries are drawn from the hash-linked audit journal. Source IPs identify network endpoints, not verified people.</p>
@@ -698,7 +1122,7 @@ export default function App() {
               {view === "secrets" && can("secrets.scan") && (
                 <section className="panel page-panel">
                   <div className="section-title-row"><PanelHeading eyebrow="CREDENTIAL HYGIENE" title="Redacting secret pattern review" icon={<Fingerprint size={15} />} /><span className="neutral-chip">NO SOURCE RETENTION</span></div>
-                  <p className="panel-intro">Paste a bounded text snippet such as a configuration excerpt or code fragment. The API checks a small set of known credential patterns, returns fingerprints only and stores neither the submitted text nor matched values. This is not a complete secret scanner.</p>
+                  <p className="panel-intro">Paste a bounded text snippet such as a configuration excerpt or code fragment. The API checks 12 high-signal credential patterns (GitHub classic &amp; fine-grained, AWS access &amp; STS, Slack, Stripe live, Google API, SendGrid, npm, PyPI, Supabase PAT, and PEM private keys), returns SHA-256 fingerprints with line numbers only, and never stores submitted text.</p>
                   <form onSubmit={scanSecrets}>
                     <label className="field-label">TEXT TO REVIEW · MAXIMUM 256 KB<textarea className="secret-input" value={secretText} onChange={(event) => setSecretText(event.target.value)} rows={8} maxLength={262144} placeholder={"# Paste a small configuration or code excerpt\nAPI_TOKEN=..."} /></label>
                     <div className="secret-actions"><span>{new TextEncoder().encode(secretText).length.toLocaleString()} bytes · API payload is not retained</span><button className="button-connect" disabled={busy || !secretText.trim()}><FileSearch size={14} /> SCAN AND REDACT</button></div>
@@ -840,11 +1264,22 @@ function Metric({ icon, label, value, foot, tone }: { icon: ReactNode; label: st
 function EmptyState({ icon, title, text, action }: { icon?: ReactNode; title: string; text: string; action?: ReactNode }) {
   return <div className="empty-state">{icon && <div className="empty-icon">{icon}</div>}<b>{title}</b><p>{text}</p>{action}</div>;
 }
-function AssetTable({ rows, onAssess, busy }: { rows: Asset[]; onAssess: (asset: Asset) => void; busy: boolean }) {
+function AssetTable({
+  rows, onAssess, onQueue, onDrift, onStatusChange, busy, queueBusy = false,
+}: {
+  rows: Asset[];
+  onAssess: (asset: Asset) => void;
+  onQueue?: (asset: Asset) => void;
+  onDrift?: (asset: Asset) => void;
+  onStatusChange?: (asset: Asset, nextStatus: string) => void;
+  busy: boolean;
+  queueBusy?: boolean;
+}) {
   return <div className="table-wrap"><table className="data-table"><thead><tr><th>ASSET</th><th>ENVIRONMENT</th><th>OWNER</th><th>CRITICALITY</th><th>AUTHORIZATION</th><th>STATUS</th><th /></tr></thead><tbody>{rows.map((asset) => {
     const expired = isAuthorizationExpired(asset.authorization_expires_at);
+    const expiringSoon = !expired && asset.status === "active" && isAuthorizationExpiringSoon(asset.authorization_expires_at);
     const actionable = asset.status === "active" && !expired;
-    return <tr key={asset.id}><td><div className="asset-name"><span><Globe2 size={14} /></span><div><b>{asset.name}</b><small>{asset.hostname}</small></div></div></td><td><span className="env-chip">{asset.environment}</span></td><td>{asset.owner}</td><td><span className="criticality-value">{asset.criticality.toFixed(1)}×</span></td><td><div className="auth-date"><CalendarClock size={12} /><span>{dateLabel(asset.authorization_expires_at)}</span></div><small className="auth-ref">{asset.authorization_reference}</small></td><td><span className={"asset-status " + (expired ? "inactive" : asset.status)}><i />{expired ? "expired" : asset.status}</span></td><td><button className="table-action" onClick={() => onAssess(asset)} disabled={busy || !actionable}><ScanLine size={13} /> ASSESS</button></td></tr>;
+    return <tr key={asset.id}><td><div className="asset-name"><span><Globe2 size={14} /></span><div><b>{asset.name}</b><small>{asset.hostname}</small></div></div></td><td><span className="env-chip">{asset.environment}</span></td><td>{asset.owner}</td><td><span className="criticality-value">{asset.criticality.toFixed(1)}×</span></td><td><div className="auth-date"><CalendarClock size={12} /><span>{dateLabel(asset.authorization_expires_at)}</span>{expiringSoon && <span className="auth-expiring-badge">SOON</span>}</div><small className="auth-ref">{asset.authorization_reference}</small></td><td>{onStatusChange && !expired ? <select className="asset-status-select" aria-label={"Status for " + asset.hostname} value={asset.status} onChange={(event) => onStatusChange(asset, event.target.value)} disabled={busy}><option value="active">active</option><option value="paused">paused</option><option value="inactive">inactive</option></select> : <span className={"asset-status " + (expired ? "inactive" : asset.status)}><i />{expired ? "expired" : asset.status}</span>}</td><td><div className="table-action-group"><button className="table-action" onClick={() => onAssess(asset)} disabled={busy || !actionable}><ScanLine size={13} /> ASSESS</button>{onQueue && <button className="table-action" onClick={() => onQueue(asset)} disabled={queueBusy || !actionable}><Clock size={12} /> QUEUE</button>}{onDrift && <button className="table-action" onClick={() => onDrift(asset)} disabled={busy}><GitCompareArrows size={12} /> DRIFT</button>}</div></td></tr>;
   })}</tbody></table></div>;
 }
 function Field({ label, value, onChange, placeholder, required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; required?: boolean }) {

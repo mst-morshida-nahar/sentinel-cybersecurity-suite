@@ -4,6 +4,18 @@ import time
 import dns.exception
 import dns.resolver
 
+_QUOTED_TXT_CHUNKS = re.compile(r'^(?:"(?:\\.|[^"\\])*"\s*)+$')
+_QUOTED_TXT_PART = re.compile(r'"((?:\\.|[^"\\])*)"')
+
+
+def _decode_record(answer, record_type: str) -> str:
+    if record_type == "TXT" and hasattr(answer, "strings"):
+        return b"".join(answer.strings).decode("utf-8", errors="replace")
+    raw = answer.to_text()
+    if record_type == "TXT" and _QUOTED_TXT_CHUNKS.fullmatch(raw.strip()):
+        return "".join(re.sub(r"\\(.)", r"\1", part) for part in _QUOTED_TXT_PART.findall(raw))
+    return raw.replace('"', "")
+
 
 def _records(resolver, name: str, record_type: str, deadline: float) -> tuple[list[str], bool]:
     """Return records and whether the lookup completed authoritatively."""
@@ -12,10 +24,10 @@ def _records(resolver, name: str, record_type: str, deadline: float) -> tuple[li
         return [], False
     try:
         answers = resolver.resolve(name, record_type, lifetime=remaining)
-        return [answer.to_text().replace('"', "") for answer in answers], True
+        return [_decode_record(answer, record_type) for answer in answers], True
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         return [], True
-    except (dns.resolver.NoNameservers, dns.exception.Timeout):
+    except dns.exception.DNSException:
         return [], False
 
 
@@ -203,7 +215,7 @@ def inspect_dns_posture(hostname: str, timeout: float = 4.0) -> tuple[dict, list
             )
         else:
             policy_match = re.search(
-                r"(?:^|;)\s*p\s*=\s*(none|quarantine|reject)(?:;|$)",
+                r"(?:^|;)\s*p\s*=\s*(none|quarantine|reject)\s*(?:;|$)",
                 dmarc_records[0],
                 re.IGNORECASE,
             )

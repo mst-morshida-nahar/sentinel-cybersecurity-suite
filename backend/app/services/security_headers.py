@@ -1,5 +1,48 @@
 import re
 
+_KNOWN_REFERRER_POLICIES = frozenset(
+    {
+        "no-referrer",
+        "no-referrer-when-downgrade",
+        "same-origin",
+        "origin",
+        "strict-origin",
+        "origin-when-cross-origin",
+        "strict-origin-when-cross-origin",
+        "unsafe-url",
+    }
+)
+
+
+def _parse_csp_policies(header_value: str) -> list[dict[str, list[str]]]:
+    policies: list[dict[str, list[str]]] = []
+    for raw_policy in header_value.split(","):
+        directives: dict[str, list[str]] = {}
+        for item in raw_policy.split(";"):
+            parts = item.strip().split()
+            if parts:
+                # CSP uses the first occurrence of a directive within each policy.
+                directives.setdefault(parts[0], parts[1:])
+        if directives:
+            policies.append(directives)
+    return policies
+
+
+def _effective_referrer_policy(header_value: str) -> str:
+    effective = ""
+    for token in header_value.split(","):
+        candidate = token.strip().lower()
+        if candidate in _KNOWN_REFERRER_POLICIES:
+            effective = candidate
+    return effective
+
+
+def _has_valid_frame_options(header_value: str | None) -> bool:
+    if not header_value:
+        return False
+    tokens = [token.strip().lower() for token in header_value.split(",") if token.strip()]
+    return bool(tokens) and all(token in {"deny", "sameorigin"} for token in tokens)
+
 
 def _finding(code: str, title: str, severity: str, description: str, recommendation: str) -> dict:
     return {
@@ -16,7 +59,7 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
     normalized = {str(key).lower(): str(value) for key, value in headers.items()}
     findings: list[dict] = []
 
-    hsts = normalized.get("strict-transport-security")
+    hsts = normalized.get("strict-transport-security", "").strip()
     if not hsts:
         findings.append(
             _finding(
@@ -28,7 +71,7 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
             )
         )
     else:
-        max_age = re.search(r"(?:^|;)\s*max-age\s*=\s*(\d+)", hsts, re.IGNORECASE)
+        max_age = re.search(r'(?:^|;)\s*max-age\s*=\s*"?(\d+)"?', hsts, re.IGNORECASE)
         if not max_age or int(max_age.group(1)) < 31_536_000:
             findings.append(
                 _finding(
@@ -39,7 +82,7 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                     "After testing HTTPS readiness, consider an HSTS max-age of at least one year.",
                 )
             )
-        if "includesubdomains" not in hsts.lower():
+        if not re.search(r"(?:^|;)\s*includesubdomains(?:\s*;|\s*$)", hsts, re.IGNORECASE):
             findings.append(
                 _finding(
                     "HSTS_SUBDOMAINS_NOT_COVERED",
@@ -50,8 +93,9 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                 )
             )
 
-    csp = normalized.get("content-security-policy", "").lower()
-    if not csp:
+    csp = normalized.get("content-security-policy", "").lower().strip()
+    csp_policies = _parse_csp_policies(csp) if csp else []
+    if not csp_policies:
         findings.append(
             _finding(
                 "MISSING_CSP",
@@ -62,15 +106,13 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
             )
         )
     else:
-        directives: dict[str, list[str]] = {}
-        for item in csp.split(";"):
-            parts = item.strip().split()
-            if parts:
-                # CSP uses the first occurrence of a directive; ignore duplicates.
-                directives.setdefault(parts[0], parts[1:])
-
-        has_script_fallback = "script-src" in directives or "default-src" in directives
-        if not has_script_fallback:
+        # Multiple comma-separated CSP headers are enforced concurrently (intersection).
+        script_policies = [
+            policy["script-src"] if "script-src" in policy else policy["default-src"]
+            for policy in csp_policies
+            if "script-src" in policy or "default-src" in policy
+        ]
+        if not script_policies:
             findings.append(
                 _finding(
                     "CSP_SCRIPT_POLICY_UNRESTRICTED",
@@ -80,39 +122,39 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                     "Define a restrictive script-src directive, or a suitable default-src fallback, and separately review script-src-elem and script-src-attr where used.",
                 )
             )
-        script_sources = directives.get("script-src", directives.get("default-src", []))
-        if "'unsafe-eval'" in script_sources:
-            findings.append(
-                _finding(
-                    "CSP_UNSAFE_EVAL",
-                    "CSP permits unsafe JavaScript evaluation",
-                    "high",
-                    "The effective script policy includes 'unsafe-eval'.",
-                    "Remove unsafe-eval and replace dynamic evaluation with safer application patterns.",
+        else:
+            if all("'unsafe-eval'" in sources for sources in script_policies):
+                findings.append(
+                    _finding(
+                        "CSP_UNSAFE_EVAL",
+                        "CSP permits unsafe JavaScript evaluation",
+                        "high",
+                        "The effective script policy includes 'unsafe-eval'.",
+                        "Remove unsafe-eval and replace dynamic evaluation with safer application patterns.",
+                    )
                 )
-            )
-        if "'unsafe-inline'" in script_sources:
-            findings.append(
-                _finding(
-                    "CSP_UNSAFE_INLINE_SCRIPT",
-                    "CSP permits inline scripts",
-                    "medium",
-                    "The effective script policy includes 'unsafe-inline'.",
-                    "Prefer nonces or hashes for required inline scripts and remove broad inline-script permission.",
+            if all("'unsafe-inline'" in sources for sources in script_policies):
+                findings.append(
+                    _finding(
+                        "CSP_UNSAFE_INLINE_SCRIPT",
+                        "CSP permits inline scripts",
+                        "medium",
+                        "The effective script policy includes 'unsafe-inline'.",
+                        "Prefer nonces or hashes for required inline scripts and remove broad inline-script permission.",
+                    )
                 )
-            )
-        if "*" in script_sources:
-            findings.append(
-                _finding(
-                    "CSP_WILDCARD_SCRIPT_SOURCE",
-                    "CSP allows scripts from any source",
-                    "high",
-                    "The effective script policy contains a wildcard source.",
-                    "Replace wildcard script sources with explicit trusted origins.",
+            if all("*" in sources for sources in script_policies):
+                findings.append(
+                    _finding(
+                        "CSP_WILDCARD_SCRIPT_SOURCE",
+                        "CSP allows scripts from any source",
+                        "high",
+                        "The effective script policy contains a wildcard source.",
+                        "Replace wildcard script sources with explicit trusted origins.",
+                    )
                 )
-            )
 
-    if normalized.get("x-content-type-options", "").lower() != "nosniff":
+    if normalized.get("x-content-type-options", "").strip().lower() != "nosniff":
         findings.append(
             _finding(
                 "MISSING_NOSNIFF",
@@ -122,19 +164,20 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                 "Set X-Content-Type-Options: nosniff.",
             )
         )
-    has_frame_ancestors = bool(directives.get("frame-ancestors")) if csp else False
-    if "x-frame-options" not in normalized and not has_frame_ancestors:
+    has_frame_ancestors = any(bool(policy.get("frame-ancestors")) for policy in csp_policies)
+    if not _has_valid_frame_options(normalized.get("x-frame-options")) and not has_frame_ancestors:
         findings.append(
             _finding(
                 "MISSING_FRAME_PROTECTION",
                 "Clickjacking protection is not apparent",
                 "medium",
-                "Neither X-Frame-Options nor a CSP frame-ancestors directive was detected.",
+                "Neither a valid X-Frame-Options (DENY or SAMEORIGIN) nor a CSP frame-ancestors directive was detected.",
                 "Set frame-ancestors in Content-Security-Policy; use X-Frame-Options for legacy clients where needed.",
             )
         )
-    referrer = normalized.get("referrer-policy", "").lower()
-    if not referrer:
+    referrer_raw = normalized.get("referrer-policy", "").strip()
+    referrer = _effective_referrer_policy(referrer_raw) if referrer_raw else ""
+    if not referrer_raw:
         findings.append(
             _finding(
                 "MISSING_REFERRER_POLICY",
@@ -154,7 +197,7 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                 "Consider strict-origin-when-cross-origin or no-referrer based on application requirements.",
             )
         )
-    permissions = normalized.get("permissions-policy", "").lower()
+    permissions = normalized.get("permissions-policy", "").strip().lower()
     if not permissions:
         findings.append(
             _finding(
@@ -165,7 +208,7 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                 "Explicitly disable browser features the application does not need.",
             )
         )
-    elif re.search(r"(?:^|[,;])\s*[a-z-]+\s*=\s*\*", permissions):
+    elif re.search(r"(?:^|[,;])\s*[a-z0-9-]+\s*=\s*\*", permissions):
         findings.append(
             _finding(
                 "PERMISSIONS_POLICY_WILDCARD",

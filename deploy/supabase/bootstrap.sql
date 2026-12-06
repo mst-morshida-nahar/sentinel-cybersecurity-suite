@@ -15,7 +15,6 @@ DECLARE
     worker_secret text;
     admin_api_key text;
     granted_role name;
-    app_table name;
 BEGIN
     SELECT decrypted_secret
       INTO app_password

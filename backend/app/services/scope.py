@@ -18,9 +18,6 @@ def normalize_domain(value: str) -> str:
         )
     try:
         candidate = candidate.encode("idna").decode("ascii").lower()
-        ipaddress.ip_address(candidate)
-    except ValueError:
-        pass
     except UnicodeError as exc:
         raise ScopeViolation("Target hostname is not valid IDNA.") from exc
     try:

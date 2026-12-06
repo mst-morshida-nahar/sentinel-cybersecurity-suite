@@ -11,6 +11,9 @@ import ssl
 from contextlib import suppress
 from datetime import UTC, datetime
 
+from app.services.network_safety import is_public_unicast_ip
+from app.services.scope import ScopeViolation, normalize_domain
+
 MAX_HEADER_BYTES = 65_536
 MAX_ADDRESSES = 16
 USER_AGENT = "SENTINEL-Defensive-Posture/0.2"
@@ -34,6 +37,8 @@ def _parse_response_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
         if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/"):
             raise ValueError
         status_code = int(status_parts[1])
+        if not 100 <= status_code <= 599:
+            raise ValueError
         http_version = status_parts[0]
         headers: dict[str, str] = {}
         for line in lines[1:]:
@@ -89,7 +94,7 @@ async def _probe_one(hostname: str, address: str, deadline: float) -> dict:
         tls_socket = writer.get_extra_info("ssl_object")
         if tls_socket is None:
             raise HttpsProbeError("TLS session metadata was unavailable.")
-        certificate = tls_socket.getpeercert()
+        certificate = tls_socket.getpeercert() or {}
         expiry_raw = certificate.get("notAfter")
         expiry = (
             datetime.fromtimestamp(ssl.cert_time_to_seconds(expiry_raw), tz=UTC)
@@ -123,6 +128,10 @@ async def inspect_https_endpoint(
     """Probe only validated public addresses while retaining hostname TLS identity."""
     if not 0 < timeout <= 20:
         raise HttpsProbeError("HTTPS timeout must be greater than 0 and at most 20 seconds.")
+    try:
+        hostname = normalize_domain(hostname)
+    except ScopeViolation as exc:
+        raise HttpsProbeError("Target hostname is not a valid DNS hostname.") from exc
     if not validated_addresses or len(validated_addresses) > MAX_ADDRESSES:
         raise HttpsProbeError("DNS answer set is empty or exceeds the configured safety limit.")
 
@@ -132,7 +141,7 @@ async def inspect_https_endpoint(
             address = ipaddress.ip_address(raw_address)
         except ValueError as exc:
             raise HttpsProbeError("DNS answer set contains an invalid IP address.") from exc
-        if not address.is_global:
+        if not is_public_unicast_ip(address):
             raise HttpsProbeError("DNS answer set contains a non-public IP address.")
         safe_addresses.append(str(address))
 
