@@ -14,6 +14,7 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from redis.asyncio import Redis
 from sqlalchemy import desc, func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -38,14 +39,19 @@ from app.routes.jobs import router as assessment_jobs_router
 from app.schemas import (
     AssessmentRequest,
     AssessmentResponse,
+    AssetBulkImportRequest,
     AssetCreate,
     AssetDriftResponse,
     AssetResponse,
     AssetUpdate,
+    BulkRemediationCreateRequest,
+    BulkRemediationUpdateRequest,
     CredentialCreate,
     CredentialCreatedResponse,
     CredentialResponse,
     CredentialRevokeResponse,
+    CredentialRotatedResponse,
+    CredentialRotateRequest,
     DriftFindingItem,
     OverviewResponse,
     RemediationCreate,
@@ -440,6 +446,104 @@ def create_api_credential(
 
 
 @app.post(
+    "/api/v1/credentials/{credential_id}/rotate",
+    response_model=CredentialRotatedResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+def rotate_api_credential(
+    credential_id: str,
+    response: Response,
+    payload: CredentialRotateRequest | None = None,
+    principal: ApiPrincipal = Depends(require_api_key),
+    db: Session = Depends(get_db),
+):
+    """Issue a replacement credential with the same label/role and optionally revoke the prior one."""
+    req = payload or CredentialRotateRequest()
+    now = datetime.now(UTC)
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            {"lock_key": 7812340912346},
+        )
+    previous = db.scalar(
+        select(ApiCredential).where(ApiCredential.id == credential_id).with_for_update()
+    )
+    if previous is None:
+        raise HTTPException(status_code=404, detail="API credential not found.")
+    if previous.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="Cannot rotate a revoked API credential.")
+    if (
+        req.revoke_previous
+        and principal.credential_source == "database"
+        and principal.credential_id == previous.id
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Set revoke_previous=false to perform overlapping self-rotation, or rotate using another admin key.",
+        )
+
+    active_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(ApiCredential)
+            .where(
+                ApiCredential.revoked_at.is_(None),
+                (ApiCredential.expires_at.is_(None)) | (ApiCredential.expires_at > now),
+            )
+        )
+        or 0
+    )
+    previous_is_active = previous.expires_at is None or _aware_utc(previous.expires_at) > now
+    effective_after = (
+        active_count if (req.revoke_previous and previous_is_active) else active_count + 1
+    )
+    if effective_after > 250:
+        raise HTTPException(
+            status_code=409, detail="The active API credential limit has been reached."
+        )
+
+    secret = secrets.token_urlsafe(48)
+    replacement = ApiCredential(
+        label=previous.label,
+        role=previous.role,
+        key_hash=hashlib.sha256(secret.encode("utf-8")).hexdigest(),
+        key_prefix=secret[:12],
+        expires_at=req.expires_at or (now + timedelta(days=90)),
+        created_by=principal.credential_id,
+        created_at=now,
+    )
+    db.add(replacement)
+    previous_revoked = False
+    if req.revoke_previous:
+        previous.revoked_at = now
+        previous_revoked = True
+    db.flush()
+    db.add(
+        record_audit_event(
+            db,
+            event_type="api_credential.rotated",
+            subject=replacement.label,
+            details=(
+                f"new_credential_id={replacement.id}; previous_credential_id={previous.id}; "
+                f"role={replacement.role}; previous_revoked={str(previous_revoked).lower()}; "
+                f"actor={principal.credential_id}"
+            ),
+        )
+    )
+    db.commit()
+    db.refresh(replacement)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return {
+        "credential": replacement,
+        "secret": secret,
+        "previous_credential_id": previous.id,
+        "previous_revoked": previous_revoked,
+    }
+
+
+@app.post(
     "/api/v1/credentials/{credential_id}/revoke",
     response_model=CredentialRevokeResponse,
     dependencies=[Depends(require_api_key)],
@@ -728,6 +832,92 @@ def create_asset(payload: AssetCreate, db: Session = Depends(get_db)):
         ) from exc
     db.refresh(item)
     return item
+
+
+@app.post(
+    "/api/v1/assets/bulk-import",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+def bulk_import_assets(payload: AssetBulkImportRequest, db: Session = Depends(get_db)):
+    """Validate and bulk-register up to 100 authorized assets, reporting per-row outcomes."""
+    existing_hostnames = set(db.scalars(select(Asset.hostname)).all())
+    seen_in_batch: set[str] = set()
+    created: list[Asset] = []
+    skipped: list[dict] = []
+    rejected: list[dict] = []
+
+    for index, raw_row in enumerate(payload.assets, start=1):
+        raw_hostname = str(raw_row.get("hostname", "")).strip() if isinstance(raw_row, dict) else ""
+        try:
+            validated = AssetCreate.model_validate(raw_row)
+        except ValidationError as exc:
+            first_err = exc.errors()[0] if exc.errors() else {"msg": "Invalid asset payload."}
+            field_path = ".".join(str(p) for p in first_err.get("loc", ()))
+            reason = (
+                f"{field_path}: {first_err.get('msg')}" if field_path else str(first_err.get("msg"))
+            )
+            rejected.append({"row": index, "hostname": raw_hostname, "reason": reason})
+            continue
+
+        try:
+            hostname = authorize_domain(validated.hostname, settings.allowed_domain_list)
+        except (ScopeViolation, ValueError) as exc:
+            rejected.append({"row": index, "hostname": validated.hostname, "reason": str(exc)})
+            continue
+
+        if hostname in existing_hostnames or hostname in seen_in_batch:
+            skipped.append(
+                {"row": index, "hostname": hostname, "reason": "Hostname already registered."}
+            )
+            continue
+
+        asset = Asset(
+            hostname=hostname,
+            name=validated.name.strip(),
+            owner=validated.owner.strip(),
+            environment=validated.environment,
+            criticality=validated.criticality,
+            authorization_expires_at=validated.authorization_expires_at,
+            authorization_reference=validated.authorization_reference.strip(),
+            tags=validated.tags,
+            status="active",
+        )
+        db.add(asset)
+        created.append(asset)
+        seen_in_batch.add(hostname)
+
+    if created:
+        try:
+            db.flush()
+            db.add(
+                record_audit_event(
+                    db,
+                    event_type="asset.bulk_imported",
+                    subject=f"{len(created)}-assets",
+                    details=(
+                        f"created={len(created)}; skipped={len(skipped)}; rejected={len(rejected)}"
+                    ),
+                )
+            )
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Bulk import conflicted with a concurrent asset registration. Retry the import.",
+            ) from exc
+        for item in created:
+            db.refresh(item)
+
+    return {
+        "created_count": len(created),
+        "skipped_count": len(skipped),
+        "rejected_count": len(rejected),
+        "created": [AssetResponse.model_validate(item).model_dump(mode="json") for item in created],
+        "skipped": skipped,
+        "rejected": rejected,
+    }
 
 
 @app.patch(
@@ -1157,6 +1347,116 @@ def create_remediation(payload: RemediationCreate, db: Session = Depends(get_db)
     return item
 
 
+_SEVERITY_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+@app.post(
+    "/api/v1/remediations/bulk",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_api_key)],
+)
+def bulk_create_remediations(payload: BulkRemediationCreateRequest, db: Session = Depends(get_db)):
+    """Create remediation tasks for all findings in an assessment meeting min_severity."""
+    assessment = db.get(Assessment, payload.assessment_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found.")
+    min_rank = _SEVERITY_ORDER.get(payload.min_severity.lower(), 0)
+    existing_codes = set(
+        db.scalars(
+            select(RemediationTask.finding_code).where(
+                RemediationTask.assessment_id == assessment.id
+            )
+        ).all()
+    )
+    created: list[RemediationTask] = []
+    skipped_existing = 0
+    seen_codes: set[str] = set()
+    for finding in assessment.findings or []:
+        code = str(finding.get("code") or "").strip()
+        if not code or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        sev = str(finding.get("severity", "info")).lower()
+        if _SEVERITY_ORDER.get(sev, 0) < min_rank:
+            continue
+        if code in existing_codes:
+            skipped_existing += 1
+            continue
+        task = RemediationTask(
+            assessment_id=assessment.id,
+            asset_id=assessment.asset_id,
+            finding_code=code,
+            title=str(finding.get("title") or code),
+            severity=sev if sev in _SEVERITY_ORDER else "medium",
+            assignee=payload.assignee.strip(),
+            due_at=payload.due_at,
+            notes=payload.notes,
+        )
+        db.add(task)
+        created.append(task)
+
+    if created:
+        db.flush()
+        db.add(
+            record_audit_event(
+                db,
+                event_type="remediation.bulk_created",
+                subject=assessment.target,
+                details=(
+                    f"assessment_id={assessment.id}; created={len(created)}; "
+                    f"skipped_existing={skipped_existing}; min_severity={payload.min_severity}"
+                ),
+            )
+        )
+        db.commit()
+        for task in created:
+            db.refresh(task)
+
+    return {
+        "created_count": len(created),
+        "skipped_existing_count": skipped_existing,
+        "tasks": [
+            RemediationResponse.model_validate(task).model_dump(mode="json") for task in created
+        ],
+    }
+
+
+@app.patch(
+    "/api/v1/remediations/bulk",
+    dependencies=[Depends(require_api_key)],
+)
+def bulk_update_remediations(payload: BulkRemediationUpdateRequest, db: Session = Depends(get_db)):
+    """Transition the status of multiple tracked remediation tasks in one atomic operation."""
+    unique_ids = list(dict.fromkeys(tid.strip() for tid in payload.task_ids if tid.strip()))
+    if not unique_ids:
+        raise HTTPException(status_code=422, detail="At least one remediation task ID is required.")
+    items = db.scalars(select(RemediationTask).where(RemediationTask.id.in_(unique_ids))).all()
+    now = datetime.now(UTC)
+    updated: list[RemediationTask] = []
+    for item in items:
+        if item.status != payload.status:
+            item.status = payload.status
+            item.updated_at = now
+            updated.append(item)
+
+    if updated:
+        db.add(
+            record_audit_event(
+                db,
+                event_type="remediation.bulk_updated",
+                subject=f"{len(updated)}-tasks",
+                details=f"status={payload.status}; updated={len(updated)}; requested={len(unique_ids)}",
+            )
+        )
+        db.commit()
+
+    return {
+        "updated_count": len(updated),
+        "matched_count": len(items),
+        "status": payload.status,
+    }
+
+
 @app.patch(
     "/api/v1/remediations/{task_id}",
     response_model=RemediationResponse,
@@ -1549,6 +1849,207 @@ def list_security_events(
             }
         )
     return results
+
+
+@app.get("/api/v1/metrics", dependencies=[Depends(require_api_key)])
+def prometheus_metrics(db: Session = Depends(get_db)):
+    """Expose non-sensitive operational telemetry in Prometheus text exposition format."""
+    from app.services.exports import render_prometheus_metrics
+
+    started = time.perf_counter()
+    db.execute(text("SELECT 1"))
+    db_latency_ms = (time.perf_counter() - started) * 1000.0
+
+    migrations_synced = False
+    try:
+        from alembic.config import Config
+        from alembic.runtime.migration import MigrationContext
+        from alembic.script import ScriptDirectory
+
+        migration_config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        head = ScriptDirectory.from_config(migration_config).get_current_head()
+        current = MigrationContext.configure(db.connection()).get_current_revision()
+        migrations_synced = bool(current and current == head)
+    except Exception:
+        migrations_synced = False
+
+    now = datetime.now(UTC)
+    cutoff_14d = now + timedelta(days=14)
+    cutoff_24h = now - timedelta(hours=24)
+
+    asset_counts = {
+        str(k): int(v)
+        for k, v in db.execute(select(Asset.status, func.count()).group_by(Asset.status)).all()
+    }
+    expired_active_assets = (
+        db.scalar(
+            select(func.count())
+            .select_from(Asset)
+            .where(Asset.status == "active", Asset.authorization_expires_at <= now)
+        )
+        or 0
+    )
+    expiring_assets_14d = (
+        db.scalar(
+            select(func.count())
+            .select_from(Asset)
+            .where(
+                Asset.status == "active",
+                Asset.authorization_expires_at > now,
+                Asset.authorization_expires_at <= cutoff_14d,
+            )
+        )
+        or 0
+    )
+
+    assessments_total = db.scalar(select(func.count()).select_from(Assessment)) or 0
+    recent_assessments = db.scalars(
+        select(Assessment).order_by(desc(Assessment.created_at)).limit(500)
+    ).all()
+    latest_by_target: dict[str, Assessment] = {}
+    for item in recent_assessments:
+        if item.target not in latest_by_target:
+            latest_by_target[item.target] = item
+    latest_list = list(latest_by_target.values())
+    avg_score = (
+        sum(int(item.score) for item in latest_list) / len(latest_list) if latest_list else 0.0
+    )
+    severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    for item in latest_list:
+        for finding in item.findings or []:
+            sev = str(finding.get("severity", "info")).lower()
+            if sev in severity_counts:
+                severity_counts[sev] += 1
+
+    remediation_counts = {
+        str(k): int(v)
+        for k, v in db.execute(
+            select(RemediationTask.status, func.count()).group_by(RemediationTask.status)
+        ).all()
+    }
+    overdue_remediations = (
+        db.scalar(
+            select(func.count())
+            .select_from(RemediationTask)
+            .where(
+                RemediationTask.status.in_(("open", "in_progress")),
+                RemediationTask.due_at.is_not(None),
+                RemediationTask.due_at < now,
+            )
+        )
+        or 0
+    )
+    job_counts = {
+        str(k): int(v)
+        for k, v in db.execute(
+            select(AssessmentJob.status, func.count()).group_by(AssessmentJob.status)
+        ).all()
+    }
+    active_credentials = (
+        db.scalar(
+            select(func.count())
+            .select_from(ApiCredential)
+            .where(
+                ApiCredential.revoked_at.is_(None),
+                (ApiCredential.expires_at.is_(None)) | (ApiCredential.expires_at > now),
+            )
+        )
+        or 0
+    )
+    expiring_credentials_14d = (
+        db.scalar(
+            select(func.count())
+            .select_from(ApiCredential)
+            .where(
+                ApiCredential.revoked_at.is_(None),
+                ApiCredential.expires_at.is_not(None),
+                ApiCredential.expires_at > now,
+                ApiCredential.expires_at <= cutoff_14d,
+            )
+        )
+        or 0
+    )
+    security_events_24h = (
+        db.scalar(
+            select(func.count())
+            .select_from(AuditEvent)
+            .where(AuditEvent.event_type.like("security.%"), AuditEvent.created_at >= cutoff_24h)
+        )
+        or 0
+    )
+    chain = verify_audit_chain(db)
+
+    body = render_prometheus_metrics(
+        version=app.version,
+        environment=settings.environment,
+        db_latency_ms=db_latency_ms,
+        migrations_synced=migrations_synced,
+        asset_counts=asset_counts,
+        expired_active_assets=int(expired_active_assets),
+        expiring_assets_14d=int(expiring_assets_14d),
+        assessments_total=int(assessments_total),
+        average_risk_score=avg_score,
+        severity_counts=severity_counts,
+        remediation_counts=remediation_counts,
+        overdue_remediations=int(overdue_remediations),
+        job_counts=job_counts,
+        active_credentials=int(active_credentials),
+        expiring_credentials_14d=int(expiring_credentials_14d),
+        security_events_24h=int(security_events_24h),
+        audit_chain_valid=bool(chain["integrity_valid"]),
+        audit_events_total=int(chain["total_events"]),
+    )
+    return Response(
+        content=body,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/v1/exports/portfolio.md", dependencies=[Depends(require_api_key)])
+def export_portfolio_markdown(db: Session = Depends(get_db)):
+    """Export an organization-wide executive Markdown security posture briefing."""
+    from app.services.exports import render_portfolio_markdown_report
+
+    assets = db.scalars(select(Asset).order_by(Asset.hostname).limit(5000)).all()
+    assessments = db.scalars(
+        select(Assessment).order_by(desc(Assessment.created_at)).limit(500)
+    ).all()
+    remediations = db.scalars(
+        select(RemediationTask).order_by(desc(RemediationTask.updated_at)).limit(2000)
+    ).all()
+    all_findings = [f for item in assessments for f in (item.findings or [])]
+    mapped_controls = controls_for_findings(all_findings)
+    chain = verify_audit_chain(db)
+    content = render_portfolio_markdown_report(
+        assets,
+        assessments,
+        remediations,
+        mapped_controls,
+        chain,
+        tool_version=app.version,
+    )
+    db.add(
+        record_audit_event(
+            db,
+            event_type="data.exported",
+            subject="portfolio",
+            details=f"dataset=portfolio; assets={len(assets)}; assessments={len(assessments)}; format=markdown",
+        )
+    )
+    db.commit()
+    return Response(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="sentinel-portfolio-briefing.md"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.get("/api/v1/exports/findings.sarif", dependencies=[Depends(require_api_key)])

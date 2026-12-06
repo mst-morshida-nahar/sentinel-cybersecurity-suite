@@ -5,16 +5,21 @@ All notable changes to SENTINEL are documented here.
 ## 0.7.0-pre — 2026-11-07
 
 ### Added
-- PostgreSQL-backed assessment jobs with idempotency, bounded retries, cancellation, lease recovery and a separate resource-bounded worker service.
+- PostgreSQL-backed assessment jobs with idempotency, bounded retries, cancellation, lease recovery, on-demand single-flight `POST /api/v1/assessment-jobs/run-next`, batch fleet enqueue (`POST /api/v1/assessment-jobs/enqueue-all`), and a separate resource-bounded worker service.
 - Configurable API request-body limits: 512 KiB by default, bounded to 1 KiB–10 MiB and enforced for declared and streamed request bodies.
 - Server-side route-to-permission RBAC for admin, analyst, asset-manager, auditor and read-only service identities.
-- Hash-only managed API credentials with one-time secret display, expiry checks, revocation, last-used tracking and audited lifecycle events.
-- Role-scoped frontend navigation and managed API credential administration.
+- Hash-only managed API credentials with one-time secret display, expiry checks, immediate and zero-downtime overlapping rotation (`POST /api/v1/credentials/{id}/rotate`), revocation, lock-free throttled last-used tracking, and audited lifecycle events.
+- Posture drift comparison (`GET /api/v1/assets/{id}/drift`), OASIS SARIF 2.1.0 exports (`findings.sarif`, `assessments/{id}/sarif`), Markdown/JSON assessment reports (`report.md`, `report.json`), executive portfolio Markdown briefing (`GET /api/v1/exports/portfolio.md`), and security CSV export (`security.csv`).
+- Enriched HTTPS/TLS passive probes capturing allowlisted sanitized headers, separated `Set-Cookie` attribute flags (`Secure`, `HttpOnly`, `SameSite`), `CORS_WILDCARD_WITH_CREDENTIALS`, `TLS_CERT_EXPIRED`, cipher bit strength, subject/issuer CN, and SAN counts without retaining cookie values.
+- Bulk CSV/JSON authorized asset import (`POST /api/v1/assets/bulk-import`), asset/remediation `DELETE` endpoints preserving historical evidence, and bulk remediation creation/status transition (`POST`/`PATCH /api/v1/remediations/bulk`).
+- Expanded secret hygiene catalog (12 redacted token patterns with line numbers and SHA-256 fingerprints) with local browser file upload/drop up to 256 KB.
+- Filtered audit journal queries (`GET /api/v1/audit?event_type=&subject=` with escaped `LIKE` matching), runtime intrusion summary (`GET /api/v1/security/summary`), DNS-pinned HMAC-signed webhook delivery and admin test endpoint (`POST /api/v1/security/webhook/test`), live subsystem diagnostics (`GET /api/v1/system/diagnostics`), and Prometheus/OpenMetrics exposition (`GET /api/v1/metrics`).
+- Role-scoped frontend console with live operational alerts popover, session disconnect, assessment history with SVG risk score trend chart, printable evidence and risk-driver inspector, bulk asset/remediation/queue controls, and credential rotation.
 
 ### Security boundaries
 - Legacy `SENTINEL_API_KEY` and `SENTINEL_API_KEYS` remain backward-compatible administrator credentials.
 - This release has service-to-service RBAC, not human identity federation, MFA, browser sessions or tenant isolation.
-- Credential quotas/rotation, per-credential asset scopes, worker sandboxing and independent network egress enforcement are separate release gates.
+- Per-credential asset scopes, worker sandboxing and independent network egress enforcement are separate release gates.
 
 ### Validation
 - Exact-head CI, CodeQL, supply-chain and container checks are required for each release PR. See the linked pull request check runs for the commit-specific results.

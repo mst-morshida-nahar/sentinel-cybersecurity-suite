@@ -251,16 +251,26 @@ def evaluate_security_headers(
     if cookie_headers:
         missing_secure = 0
         missing_httponly = 0
+        missing_samesite = 0
         for raw_cookie in cookie_headers:
             # Inspect only semicolon-separated attribute flags; never store cookie values.
             parts = raw_cookie.split(";")[1:]
-            flags = {
-                part.strip().split("=", 1)[0].strip().lower() for part in parts if part.strip()
-            }
-            if "secure" not in flags:
+            attrs: dict[str, str] = {}
+            for part in parts:
+                cleaned = part.strip()
+                if not cleaned:
+                    continue
+                if "=" in cleaned:
+                    attr_name, attr_val = cleaned.split("=", 1)
+                    attrs[attr_name.strip().lower()] = attr_val.strip().lower()
+                else:
+                    attrs[cleaned.lower()] = ""
+            if "secure" not in attrs:
                 missing_secure += 1
-            if "httponly" not in flags:
+            if "httponly" not in attrs:
                 missing_httponly += 1
+            if attrs.get("samesite") not in {"strict", "lax", "none"}:
+                missing_samesite += 1
         if missing_secure:
             findings.append(
                 _finding(
@@ -279,6 +289,16 @@ def evaluate_security_headers(
                     "medium",
                     f"{missing_httponly} Set-Cookie header(s) omit the HttpOnly flag.",
                     "Mark session and authentication cookies HttpOnly unless client-side script access is explicitly required.",
+                )
+            )
+        if missing_samesite:
+            findings.append(
+                _finding(
+                    "COOKIE_MISSING_SAMESITE",
+                    "Response cookie omits an explicit SameSite policy",
+                    "low",
+                    f"{missing_samesite} Set-Cookie header(s) omit a valid SameSite attribute (Strict, Lax, or None).",
+                    "Set SameSite=Lax or SameSite=Strict (or SameSite=None with Secure when cross-site delivery is required) to mitigate CSRF exposure.",
                 )
             )
     return findings

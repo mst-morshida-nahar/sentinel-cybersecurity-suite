@@ -12,7 +12,7 @@ from app.auth import require_api_key
 from app.config import get_settings
 from app.database import get_db
 from app.models import AssessmentJob, Asset
-from app.schemas import AssessmentJobCreate, AssessmentJobResponse
+from app.schemas import AssessmentJobCreate, AssessmentJobResponse, BulkJobEnqueueRequest
 from app.services.audit import record_audit_event
 from app.services.jobs import enqueue_assessment_job, request_job_cancel, retry_job
 from app.services.scope import ScopeViolation, authorize_domain
@@ -247,6 +247,104 @@ def retry_assessment_job(job_id: str, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(item)
     return item
+
+
+@router.post(
+    "/assessment-jobs/enqueue-all",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_api_key)],
+)
+def enqueue_all_active_assessment_jobs(
+    payload: BulkJobEnqueueRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """Queue passive posture assessments for all active, authorized assets without duplicates."""
+    req = payload or BulkJobEnqueueRequest()
+    now = datetime.now(UTC)
+
+    _acquire_queue_admission_lock(db)
+
+    query = select(Asset).where(Asset.status == "active").order_by(Asset.hostname)
+    if req.environment:
+        query = query.where(Asset.environment == req.environment)
+    candidates = db.scalars(query).all()
+
+    eligible: list[Asset] = []
+    skipped_unauthorized = 0
+    for asset in candidates:
+        if _aware_utc(asset.authorization_expires_at) <= now:
+            skipped_unauthorized += 1
+            continue
+        try:
+            authorize_domain(asset.hostname, settings.allowed_domain_list)
+        except (ScopeViolation, ValueError):
+            skipped_unauthorized += 1
+            continue
+        eligible.append(asset)
+
+    in_flight_rows = db.scalars(
+        select(AssessmentJob.asset_id).where(
+            AssessmentJob.status.in_(("queued", "running", "cancel_requested")),
+            AssessmentJob.asset_id.is_not(None),
+        )
+    ).all()
+    in_flight_ids = set(in_flight_rows)
+    pending_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(AssessmentJob)
+            .where(AssessmentJob.status.in_(("queued", "running", "cancel_requested")))
+        )
+        or 0
+    )
+    available_slots = max(0, settings.max_pending_assessment_jobs - int(pending_count))
+
+    created_jobs: list[AssessmentJob] = []
+    skipped_in_flight = 0
+    skipped_capacity = 0
+    for asset in eligible:
+        if asset.id in in_flight_ids:
+            skipped_in_flight += 1
+            continue
+        if len(created_jobs) >= available_slots:
+            skipped_capacity += 1
+            continue
+        job = enqueue_assessment_job(
+            db,
+            asset,
+            scheduled_for=req.scheduled_for,
+            idempotency_digest=None,
+            existing_ok=False,
+        )
+        created_jobs.append(job)
+        in_flight_ids.add(asset.id)
+
+    if created_jobs:
+        db.add(
+            record_audit_event(
+                db,
+                event_type="assessment.job.bulk_queued",
+                subject=req.environment or "all-environments",
+                details=(
+                    f"queued={len(created_jobs)}; skipped_in_flight={skipped_in_flight}; "
+                    f"skipped_unauthorized={skipped_unauthorized}; skipped_capacity={skipped_capacity}"
+                ),
+            )
+        )
+        db.commit()
+        for job in created_jobs:
+            db.refresh(job)
+
+    return {
+        "queued_count": len(created_jobs),
+        "skipped_in_flight_count": skipped_in_flight,
+        "skipped_unauthorized_count": skipped_unauthorized,
+        "skipped_capacity_count": skipped_capacity,
+        "jobs": [
+            AssessmentJobResponse.model_validate(job).model_dump(mode="json")
+            for job in created_jobs
+        ],
+    }
 
 
 @router.post(

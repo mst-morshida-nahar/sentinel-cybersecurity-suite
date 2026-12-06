@@ -1447,3 +1447,260 @@ def test_operational_lifecycle_reports_diagnostics_filters_and_deletions(client,
     integrity = client.get("/api/v1/audit/integrity", headers=API_HEADERS)
     assert integrity.status_code == 200
     assert integrity.json()["integrity_valid"] is True
+
+
+def test_enterprise_bulk_operations_credential_rotation_portfolio_and_metrics(client):
+    from app.models import AssessmentJob, Asset
+    from app.services.assessment_store import add_assessment_result
+
+    future = (datetime.now(UTC) + timedelta(days=60)).isoformat()
+
+    # 1. Bulk import assets: 2 valid, 1 duplicate in batch, 1 out-of-scope rejected.
+    imp = client.post(
+        "/api/v1/assets/bulk-import",
+        headers=API_HEADERS,
+        json={
+            "assets": [
+                {
+                    "hostname": "fleet-a.example.com",
+                    "name": "Fleet A",
+                    "owner": "SecOps",
+                    "environment": "production",
+                    "criticality": 1.5,
+                    "authorization_expires_at": future,
+                    "authorization_reference": "CHG-BULK-1",
+                    "tags": ["tier-1"],
+                },
+                {
+                    "hostname": "fleet-b.example.com",
+                    "name": "Fleet B",
+                    "owner": "SRE",
+                    "environment": "staging",
+                    "criticality": 1.0,
+                    "authorization_expires_at": future,
+                    "authorization_reference": "CHG-BULK-2",
+                },
+                {
+                    "hostname": "fleet-a.example.com",
+                    "name": "Duplicate A",
+                    "owner": "SecOps",
+                    "environment": "production",
+                    "criticality": 1.0,
+                    "authorization_expires_at": future,
+                    "authorization_reference": "CHG-BULK-DUP",
+                },
+                {
+                    "hostname": "evil.unauthorized.invalid",
+                    "name": "Blocked",
+                    "owner": "Unknown",
+                    "environment": "production",
+                    "criticality": 1.0,
+                    "authorization_expires_at": future,
+                    "authorization_reference": "CHG-BULK-BAD",
+                },
+            ]
+        },
+    )
+    assert imp.status_code == 201
+    imp_body = imp.json()
+    assert imp_body["created_count"] == 2
+    assert imp_body["skipped_count"] == 1
+    assert imp_body["rejected_count"] == 1
+    fleet_a_id = imp_body["created"][0]["id"]
+
+    # 2. Fleet enqueue-all filtered by environment + deduplication on immediate repeat.
+    with SessionLocal() as db:
+        for job in (
+            db.query(AssessmentJob)
+            .filter(AssessmentJob.status.in_(("queued", "running", "cancel_requested")))
+            .all()
+        ):
+            job.status = "cancelled"
+        db.commit()
+
+    enq_prod = client.post(
+        "/api/v1/assessment-jobs/enqueue-all",
+        headers=API_HEADERS,
+        json={"environment": "production"},
+    )
+    assert enq_prod.status_code == 202
+    assert enq_prod.json()["queued_count"] >= 1
+    enq_repeat = client.post(
+        "/api/v1/assessment-jobs/enqueue-all",
+        headers=API_HEADERS,
+        json={"environment": "production"},
+    )
+    assert enq_repeat.status_code == 202
+    assert enq_repeat.json()["queued_count"] == 0
+    assert enq_repeat.json()["skipped_in_flight_count"] >= 1
+
+    # 3. Bulk create & bulk update remediation tasks.
+    with SessionLocal() as db:
+        asset_obj = db.get(Asset, fleet_a_id)
+        assessment = add_assessment_result(
+            db,
+            {
+                "target": "fleet-a.example.com",
+                "status": "completed",
+                "score": 78,
+                "risk_level": "high",
+                "findings": [
+                    {
+                        "code": "CORS_WILDCARD_WITH_CREDENTIALS",
+                        "title": "CORS wildcard with credentials",
+                        "severity": "high",
+                        "category": "web-security",
+                    },
+                    {
+                        "code": "MISSING_CSP",
+                        "title": "Missing CSP",
+                        "severity": "medium",
+                        "category": "web-security",
+                    },
+                    {
+                        "code": "COOKIE_MISSING_SAMESITE",
+                        "title": "Missing SameSite",
+                        "severity": "low",
+                        "category": "web-security",
+                    },
+                ],
+                "evidence": {},
+                "risk_explanation": {"model": "sentinel-exponential-v2", "drivers": []},
+            },
+            asset=asset_obj,
+            max_records=100,
+        )
+        db.commit()
+        assessment_id = assessment.id
+
+    bulk_rem = client.post(
+        "/api/v1/remediations/bulk",
+        headers=API_HEADERS,
+        json={"assessment_id": assessment_id, "min_severity": "medium", "assignee": "AppSec"},
+    )
+    assert bulk_rem.status_code == 201
+    assert bulk_rem.json()["created_count"] == 2
+    task_ids = [t["id"] for t in bulk_rem.json()["tasks"]]
+
+    # Repeat skips already-existing tasks.
+    bulk_rem_dup = client.post(
+        "/api/v1/remediations/bulk",
+        headers=API_HEADERS,
+        json={"assessment_id": assessment_id, "min_severity": "medium"},
+    )
+    assert bulk_rem_dup.status_code == 201
+    assert bulk_rem_dup.json()["created_count"] == 0
+    assert bulk_rem_dup.json()["skipped_existing_count"] == 2
+
+    bulk_patch = client.patch(
+        "/api/v1/remediations/bulk",
+        headers=API_HEADERS,
+        json={"task_ids": task_ids, "status": "resolved"},
+    )
+    assert bulk_patch.status_code == 200
+    assert bulk_patch.json()["updated_count"] == 2
+
+    # 4. Managed API credential rotation (immediate + overlapping self-rotation guard).
+    svc = client.post(
+        "/api/v1/credentials",
+        headers=API_HEADERS,
+        json={"label": "CI Runner", "role": "analyst"},
+    ).json()
+    old_secret = svc["secret"]
+    old_id = svc["credential"]["id"]
+
+    rotated = client.post(
+        f"/api/v1/credentials/{old_id}/rotate",
+        headers=API_HEADERS,
+        json={"revoke_previous": True},
+    )
+    assert rotated.status_code == 201
+    assert rotated.headers["cache-control"] == "no-store"
+    rot_body = rotated.json()
+    assert rot_body["previous_revoked"] is True
+    assert client.get("/api/v1/me", headers={"X-API-Key": old_secret}).status_code == 401
+    assert client.get("/api/v1/me", headers={"X-API-Key": rot_body["secret"]}).status_code == 200
+
+    # Rotating an already-revoked credential fails with 409.
+    assert (
+        client.post(f"/api/v1/credentials/{old_id}/rotate", headers=API_HEADERS).status_code == 409
+    )
+
+    # Self-rotation with revoke_previous=True is blocked (409); overlap mode succeeds (201).
+    admin_svc = client.post(
+        "/api/v1/credentials",
+        headers=API_HEADERS,
+        json={"label": "Managed Admin", "role": "admin"},
+    ).json()
+    admin_headers = {"X-API-Key": admin_svc["secret"]}
+    admin_id = admin_svc["credential"]["id"]
+    assert (
+        client.post(
+            f"/api/v1/credentials/{admin_id}/rotate",
+            headers=admin_headers,
+            json={"revoke_previous": True},
+        ).status_code
+        == 409
+    )
+    overlap = client.post(
+        f"/api/v1/credentials/{admin_id}/rotate",
+        headers=admin_headers,
+        json={"revoke_previous": False},
+    )
+    assert overlap.status_code == 201
+    assert overlap.json()["previous_revoked"] is False
+    # Both old and new secrets work during overlap window.
+    assert client.get("/api/v1/me", headers=admin_headers).status_code == 200
+    assert (
+        client.get("/api/v1/me", headers={"X-API-Key": overlap.json()["secret"]}).status_code == 200
+    )
+
+    # 5. Executive portfolio Markdown export & Prometheus / OpenMetrics endpoint.
+    portfolio = client.get("/api/v1/exports/portfolio.md", headers=API_HEADERS)
+    assert portfolio.status_code == 200
+    assert portfolio.headers["content-type"].startswith("text/markdown")
+    assert portfolio.headers["cache-control"] == "no-store"
+    assert "SENTINEL Executive Portfolio Security Briefing" in portfolio.text
+    assert "fleet-a.example.com" in portfolio.text
+
+    metrics = client.get("/api/v1/metrics", headers=API_HEADERS)
+    assert metrics.status_code == 200
+    assert metrics.headers["content-type"].startswith("text/plain")
+    assert "sentinel_database_up 1" in metrics.text
+    assert 'sentinel_assets_total{status="active"}' in metrics.text
+    assert "sentinel_audit_chain_valid 1" in metrics.text
+
+    # 6. RBAC: read_only blocked from all new mutating/system endpoints.
+    ro_secret = client.post(
+        "/api/v1/credentials",
+        headers=API_HEADERS,
+        json={"label": "Phase4 RO", "role": "read_only"},
+    ).json()["secret"]
+    ro_h = {"X-API-Key": ro_secret}
+    assert client.get("/api/v1/metrics", headers=ro_h).status_code == 403
+    assert client.get("/api/v1/exports/portfolio.md", headers=ro_h).status_code == 403
+    assert (
+        client.post("/api/v1/assets/bulk-import", headers=ro_h, json={"assets": [{}]}).status_code
+        == 403
+    )
+    assert client.post("/api/v1/assessment-jobs/enqueue-all", headers=ro_h).status_code == 403
+    assert (
+        client.post(
+            "/api/v1/remediations/bulk", headers=ro_h, json={"assessment_id": assessment_id}
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch(
+            "/api/v1/remediations/bulk",
+            headers=ro_h,
+            json={"task_ids": task_ids, "status": "open"},
+        ).status_code
+        == 403
+    )
+    assert client.post(f"/api/v1/credentials/{admin_id}/rotate", headers=ro_h).status_code == 403
+
+    # 7. Audit hash chain stays completely valid.
+    assert (
+        client.get("/api/v1/audit/integrity", headers=API_HEADERS).json()["integrity_valid"] is True
+    )

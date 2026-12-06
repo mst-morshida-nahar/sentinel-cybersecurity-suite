@@ -350,3 +350,65 @@ class CredentialRevokeResponse(BaseModel):
     id: str
     status: str
     revoked_at: datetime
+
+
+class CredentialRotateRequest(BaseModel):
+    expires_at: datetime | None = None
+    revoke_previous: bool = True
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_rotate_expiry(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return value
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Credential expiry must include a timezone.")
+        current = datetime.now(UTC)
+        if value <= current:
+            raise ValueError("Credential expiry must be in the future.")
+        if value > current + timedelta(days=365):
+            raise ValueError("Credential expiry cannot be more than 365 days ahead.")
+        return value
+
+
+class CredentialRotatedResponse(BaseModel):
+    credential: CredentialResponse
+    secret: str
+    previous_credential_id: str
+    previous_revoked: bool
+
+
+class AssetBulkImportRequest(BaseModel):
+    assets: list[dict] = Field(min_length=1, max_length=100)
+
+
+class BulkRemediationCreateRequest(BaseModel):
+    assessment_id: str
+    min_severity: str = Field(default="info", pattern="^(info|low|medium|high|critical)$")
+    assignee: str = Field(default="", max_length=120)
+    due_at: datetime | None = None
+    notes: str = Field(default="", max_length=4000)
+
+    @field_validator("due_at")
+    @classmethod
+    def validate_bulk_due_at(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Due date must include a timezone.")
+        return value
+
+
+class BulkRemediationUpdateRequest(BaseModel):
+    task_ids: list[str] = Field(min_length=1, max_length=100)
+    status: str = Field(pattern="^(open|in_progress|resolved|accepted)$")
+
+
+class BulkJobEnqueueRequest(BaseModel):
+    environment: str | None = Field(default=None, pattern="^(production|staging|development|lab)$")
+    scheduled_for: datetime | None = None
+
+    @field_validator("scheduled_for")
+    @classmethod
+    def validate_bulk_scheduled_for(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("Scheduled run time must include a timezone.")
+        return value

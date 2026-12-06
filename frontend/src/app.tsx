@@ -4,7 +4,7 @@ import {
   Activity, AlertTriangle, ArrowUpRight, Bell, CalendarClock, CheckCircle2, Clock, Cpu, Download,
   ChevronDown, ChevronRight, CircleDot, ClipboardCheck, Database, Eye, FileText, Fingerprint,
   GitCompareArrows, Globe2, KeyRound, Layers3, ListChecks, LockKeyhole, LogOut, Pencil, Play, Plus,
-  Radar, RefreshCw, RotateCcw, ScanLine, Search, Send, Server, Settings2, ShieldAlert, ShieldCheck,
+  Printer, Radar, RefreshCw, RotateCcw, ScanLine, Search, Send, Server, Settings2, ShieldAlert, ShieldCheck,
   CreditCard, Trash2, Upload, Workflow, FileSearch, XCircle, Zap,
 } from "lucide-react";
 
@@ -157,6 +157,13 @@ type ApiCredential = {
   revoked_at?: string | null; created_by: string; created_at: string; last_used_at?: string | null;
 };
 type CreatedCredential = { credential: ApiCredential; secret: string };
+type BulkImportOutcome = {
+  created_count: number;
+  skipped_count: number;
+  rejected_count: number;
+  skipped: { row: number; hostname: string; reason: string }[];
+  rejected: { row: number; hostname: string; reason: string }[];
+};
 type PublicPlan = {
   code: string;
   name: string;
@@ -300,6 +307,73 @@ function toRequiredIsoDate(value: string, label: string): string {
   return parsed.toISOString();
 }
 
+function parseCsvLine(line: string): string[] {
+  const cells: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      cells.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function parseBulkAssetInput(raw: string): Record<string, unknown>[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed as Record<string, unknown>[];
+    if (parsed && typeof parsed === "object" && Array.isArray((parsed as { assets?: unknown[] }).assets)) {
+      return (parsed as { assets: Record<string, unknown>[] }).assets;
+    }
+    throw new Error("JSON import must be an array of asset objects or an object containing an assets array.");
+  }
+  const lines = trimmed.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) {
+    throw new Error("CSV import requires a header row followed by at least one asset row.");
+  }
+  const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase().replace(/[\s-]+/g, "_"));
+  const defaultExpiry = new Date(Date.now() + 90 * 86400000).toISOString();
+  return lines.slice(1).map((line) => {
+    const values = parseCsvLine(line);
+    const row: Record<string, string> = {};
+    headers.forEach((key, idx) => { row[key] = values[idx] ?? ""; });
+    const rawTags = row.tags || "";
+    const tags = rawTags.split(/[;|]/).map((t) => t.trim()).filter(Boolean);
+    const crit = Number(row.criticality || "1.0");
+    return {
+      hostname: row.hostname || "",
+      name: row.name || row.hostname || "",
+      owner: row.owner || "",
+      environment: (row.environment || "production").toLowerCase(),
+      criticality: Number.isFinite(crit) ? crit : 1.0,
+      authorization_expires_at: row.authorization_expires_at || defaultExpiry,
+      authorization_reference: row.authorization_reference || "IMPORT-90D",
+      tags,
+    };
+  });
+}
+
 export default function App() {
   const [planCatalog, setPlanCatalog] = useState<PublicPlanCatalog | null>(null);
   const [plansLoading, setPlansLoading] = useState(true);
@@ -334,11 +408,19 @@ export default function App() {
   const [securitySeverityFilter, setSecuritySeverityFilter] = useState("all");
   const [securitySummary, setSecuritySummary] = useState<SecuritySummary | null>(null);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [metricsText, setMetricsText] = useState<string>("");
+  const [showMetrics, setShowMetrics] = useState(false);
+  const [showImportForm, setShowImportForm] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importResult, setImportResult] = useState<BulkImportOutcome | null>(null);
+  const [bulkJobEnv, setBulkJobEnv] = useState("");
+  const [selectedTaskIds, setSelectedTaskIds] = useState<string[]>([]);
   const [showAlertsMenu, setShowAlertsMenu] = useState(false);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const secretFileInputRef = useRef<HTMLInputElement | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [remediations, setRemediations] = useState<Remediation[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
@@ -394,6 +476,11 @@ export default function App() {
     setSecurityEvents([]);
     setSecuritySummary(null);
     setDiagnostics(null);
+    setMetricsText("");
+    setShowMetrics(false);
+    setShowImportForm(false);
+    setImportResult(null);
+    setSelectedTaskIds([]);
     setAuditIntegrity(null);
     setControls([]);
     setCredentials([]);
@@ -789,6 +876,160 @@ export default function App() {
   function openAssessmentInspector(assessmentId: string) {
     setSelectedAssessmentId(assessmentId);
     setView("assessments");
+  }
+
+  async function downloadPortfolioReport() {
+    await triggerDownload(
+      "/api/v1/exports/portfolio.md",
+      "sentinel-portfolio-briefing.md",
+      "Executive Portfolio Briefing",
+    );
+  }
+
+  function downloadCsvTemplate() {
+    const exp = new Date(Date.now() + 90 * 86400000).toISOString();
+    const csv = [
+      "hostname,name,owner,environment,criticality,authorization_expires_at,authorization_reference,tags",
+      `portal.example.com,Customer Portal,Platform Security,production,1.5,${exp},CHANGE-SEC-1001,internet-facing;tier-1`,
+      `api.example.com,Public API Gateway,Core SRE,staging,1.0,${exp},CHANGE-SEC-1002,api;gateway`,
+    ].join("\n") + "\n";
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "sentinel-assets-template.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleImportFile(file: File | null | undefined) {
+    if (!file) return;
+    if (file.size > 512_000) {
+      notify("Import file exceeds 500 KB.", "error");
+      return;
+    }
+    try {
+      setImportText(await file.text());
+      setImportResult(null);
+      notify("Loaded " + file.name + ". Review and click IMPORT ASSETS.", "info");
+    } catch {
+      notify("Unable to read the selected import file.", "error");
+    }
+  }
+
+  async function submitBulkImport(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await runAction(async () => {
+      const parsedRows = parseBulkAssetInput(importText);
+      if (!parsedRows.length) throw new Error("Paste or load at least one asset row before importing.");
+      if (parsedRows.length > 100) throw new Error("Bulk import supports up to 100 rows per batch.");
+      const outcome = await api<BulkImportOutcome>("/api/v1/assets/bulk-import", {
+        method: "POST",
+        body: JSON.stringify({ assets: parsedRows }),
+      });
+      setImportResult(outcome);
+      await refreshData();
+      notify(
+        `Bulk import finished: ${outcome.created_count} created, ${outcome.skipped_count} skipped, ${outcome.rejected_count} rejected.`,
+        outcome.created_count > 0 ? "success" : "info",
+      );
+    });
+  }
+
+  async function enqueueAllActiveJobs() {
+    await runAction(async () => {
+      const outcome = await api<{
+        queued_count: number;
+        skipped_in_flight_count: number;
+        skipped_unauthorized_count: number;
+        skipped_capacity_count: number;
+      }>("/api/v1/assessment-jobs/enqueue-all", {
+        method: "POST",
+        body: JSON.stringify(bulkJobEnv ? { environment: bulkJobEnv } : {}),
+      });
+      await refreshData();
+      notify(
+        `Fleet queue complete: ${outcome.queued_count} queued (${outcome.skipped_in_flight_count} already in flight, ${outcome.skipped_unauthorized_count} expired/out-of-scope).`,
+        outcome.queued_count > 0 ? "success" : "info",
+      );
+    });
+  }
+
+  async function bulkCreateRemediations(assessmentId: string, minSeverity = "info") {
+    await runAction(async () => {
+      const outcome = await api<{ created_count: number; skipped_existing_count: number }>(
+        "/api/v1/remediations/bulk",
+        {
+          method: "POST",
+          body: JSON.stringify({ assessment_id: assessmentId, min_severity: minSeverity }),
+        },
+      );
+      await refreshData();
+      notify(
+        `Created ${outcome.created_count} remediation task(s) (${outcome.skipped_existing_count} already tracked).`,
+        outcome.created_count > 0 ? "success" : "info",
+      );
+    });
+  }
+
+  function toggleTaskSelection(taskId: string) {
+    setSelectedTaskIds((prev) => (prev.includes(taskId) ? prev.filter((id) => id !== taskId) : [...prev, taskId]));
+  }
+
+  async function bulkUpdateRemediationStatus(nextStatus: string) {
+    if (!selectedTaskIds.length) return;
+    await runAction(async () => {
+      const outcome = await api<{ updated_count: number; status: string }>("/api/v1/remediations/bulk", {
+        method: "PATCH",
+        body: JSON.stringify({ task_ids: selectedTaskIds, status: nextStatus }),
+      });
+      setSelectedTaskIds([]);
+      await refreshData();
+      notify(`Updated ${outcome.updated_count} task(s) to ${nextStatus.replace("_", " ")}.`, "success");
+    });
+  }
+
+  async function rotateCredential(credential: ApiCredential) {
+    const isSelf = identity?.credential_source === "database" && credential.id === identity.credential_id;
+    const promptMsg = isSelf
+      ? `Rotate your active session key "${credential.label}" with zero-downtime overlap? A fresh replacement key will be issued while your current key stays active until you revoke it.`
+      : `Rotate "${credential.label}"? A new secret will be issued immediately and the previous secret will be revoked.`;
+    if (!window.confirm(promptMsg)) return;
+    await runAction(async () => {
+      const rotated = await api<{
+        credential: ApiCredential;
+        secret: string;
+        previous_revoked: boolean;
+      }>("/api/v1/credentials/" + credential.id + "/rotate", {
+        method: "POST",
+        body: JSON.stringify({ revoke_previous: !isSelf }),
+      });
+      setCreatedCredential({ credential: rotated.credential, secret: rotated.secret });
+      await loadCredentials();
+      notify(
+        rotated.previous_revoked
+          ? `Rotated ${credential.label} and revoked the prior key. Copy the new secret now.`
+          : `Issued overlapping replacement key for ${credential.label}. Switch callers and revoke the old key when ready.`,
+        "success",
+      );
+    });
+  }
+
+  async function loadPrometheusMetrics() {
+    await runAction(async () => {
+      const response = await fetch(API_BASE + "/api/v1/metrics", {
+        headers: { "X-API-Key": apiKey.trim(), Accept: "text/plain" },
+      });
+      if (!response.ok) throw new Error("Failed to load Prometheus metrics (" + response.status + ").");
+      setMetricsText(await response.text());
+      setShowMetrics(true);
+    });
+  }
+
+  async function downloadPrometheusMetrics() {
+    await triggerDownload("/api/v1/metrics", "sentinel-metrics.prom", "Prometheus Metrics");
   }
 
   async function updateAssetStatus(asset: Asset, nextStatus: string) {
@@ -1242,8 +1483,46 @@ export default function App() {
 
               {view === "assets" && (
                 <section className="panel page-panel">
-                  <div className="section-title-row"><PanelHeading eyebrow="AUTHORIZED ASSET REGISTER" title="Inventory and authorization" icon={<Server size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("assets")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}{can("asset.write") && <button className="button-small" onClick={() => setShowAssetForm(!showAssetForm)}><Plus size={14} /> {showAssetForm ? "CLOSE FORM" : "REGISTER ASSET"}</button>}</div></div>
+                  <div className="section-title-row"><PanelHeading eyebrow="AUTHORIZED ASSET REGISTER" title="Inventory and authorization" icon={<Server size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("assets")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}{can("asset.write") && <><button className="table-action" onClick={() => { setShowImportForm(!showImportForm); setShowAssetForm(false); setEditingAssetId(null); }}><Upload size={13} /> {showImportForm ? "CLOSE IMPORT" : "BULK IMPORT"}</button><button className="button-small" onClick={() => { setShowAssetForm(!showAssetForm); setShowImportForm(false); setEditingAssetId(null); }}><Plus size={14} /> {showAssetForm ? "CLOSE FORM" : "REGISTER ASSET"}</button></>}</div></div>
                   <div className="page-toolbar"><div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search hostname, owner or environment (press /)" /></div><span className="data-count">{visibleAssets.length} ASSETS</span></div>
+                  {can("asset.write") && showImportForm && (
+                    <form className="asset-form" onSubmit={submitBulkImport}>
+                      <div className="form-heading">
+                        <div><span>BULK CSV / JSON IMPORTER</span><b>Register up to 100 authorized hostnames per batch</b></div>
+                        <div className="header-actions">
+                          <input ref={importFileInputRef} type="file" hidden accept=".csv,.json,.txt" onChange={(event) => { handleImportFile(event.target.files?.[0]); event.currentTarget.value = ""; }} />
+                          <button type="button" className="table-action" onClick={() => importFileInputRef.current?.click()} disabled={busy}><Upload size={12} /> LOAD FILE</button>
+                          <button type="button" className="link-button" onClick={downloadCsvTemplate}><Download size={12} /> CSV TEMPLATE</button>
+                        </div>
+                      </div>
+                      <label className="field-label">CSV (HEADER ROW REQUIRED) OR JSON ARRAY · SEMICOLON-SEPARATED TAGS
+                        <textarea className="secret-input" rows={5} value={importText} onChange={(event) => setImportText(event.target.value)} placeholder={"hostname,name,owner,environment,criticality,authorization_reference,tags\nportal.example.com,Customer Portal,Platform Security,production,1.5,CHG-1001,tier-1;public"} />
+                      </label>
+                      <div className="form-footer">
+                        <p>Each hostname is validated individually against the server-side scope allowlist; existing hostnames are skipped without failing valid rows.</p>
+                        <button className="button-connect" type="submit" disabled={busy || !importText.trim()}><Upload size={14} /> IMPORT ASSETS</button>
+                      </div>
+                      {importResult && (
+                        <div className="import-result-box">
+                          <div className="import-result-summary">
+                            <span className="diag-pill ok">{importResult.created_count} CREATED</span>
+                            <span className="diag-pill muted">{importResult.skipped_count} SKIPPED</span>
+                            <span className={"diag-pill " + (importResult.rejected_count > 0 ? "warn" : "muted")}>{importResult.rejected_count} REJECTED</span>
+                          </div>
+                          {importResult.rejected.length > 0 && (
+                            <div className="import-issues">
+                              {importResult.rejected.map((item) => <small key={"rej-" + item.row}>Row {item.row} (<code>{item.hostname || "—"}</code>): {item.reason}</small>)}
+                            </div>
+                          )}
+                          {importResult.skipped.length > 0 && (
+                            <div className="import-issues muted">
+                              {importResult.skipped.map((item) => <small key={"skip-" + item.row}>Row {item.row} (<code>{item.hostname}</code>): {item.reason}</small>)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </form>
+                  )}
                   {can("asset.write") && showAssetForm && <form className="asset-form" onSubmit={registerAsset}>
                     <div className="form-heading"><div><span>NEW AUTHORIZED ASSET</span><b>Register a managed hostname</b></div><span className="form-secure"><LockKeyhole size={12} /> SCOPE CHECKED</span></div>
                     <div className="form-grid">
@@ -1325,7 +1604,7 @@ export default function App() {
                   <div className="section-title-row">
                     <PanelHeading eyebrow="TELEMETRY & EXECUTIVE BRIEFINGS" title="Assessment reports and evidence" icon={<FileText size={15} />} />
                     <div className="header-actions">
-                      {can("export.read") && <button className="link-button" onClick={() => downloadExport("assessments")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}
+                      {can("export.read") && <><button className="button-small" onClick={downloadPortfolioReport} disabled={busy}><FileText size={13} /> PORTFOLIO BRIEFING (.MD)</button><button className="link-button" onClick={() => downloadExport("assessments")} disabled={busy}><Download size={13} /> EXPORT CSV</button></>}
                       <span className="data-count">{assessments.length} RETAINED REVIEWS</span>
                     </div>
                   </div>
@@ -1361,7 +1640,7 @@ export default function App() {
                           </tbody>
                         </table>
                       </div>
-                      {selectedAssessment && <AssessmentEvidencePanel assessment={selectedAssessment} canExport={can("export.read")} busy={busy} onExportMd={() => downloadAssessmentReport(selectedAssessment.id, "md")} onExportJson={() => downloadAssessmentReport(selectedAssessment.id, "json")} onExportSarif={() => downloadSarif(selectedAssessment.id)} />}
+                      {selectedAssessment && <AssessmentEvidencePanel assessment={selectedAssessment} canExport={can("export.read")} canCreateTasks={can("remediation.write")} busy={busy} onExportMd={() => downloadAssessmentReport(selectedAssessment.id, "md")} onExportJson={() => downloadAssessmentReport(selectedAssessment.id, "json")} onExportSarif={() => downloadSarif(selectedAssessment.id)} onBulkCreateTasks={() => bulkCreateRemediations(selectedAssessment.id)} />}
                     </>
                   ) : <EmptyState icon={<FileText size={23} />} title="No assessment reports yet" text="Run an assessment from the Command center or Asset inventory to inspect TLS certificates, DNS posture and sanitized HTTP headers." />}
                 </section>
@@ -1400,6 +1679,24 @@ export default function App() {
                       <button className="button-connect" type="submit" disabled={busy || !jobAssetId}><Play size={13} /> ENQUEUE JOB</button>
                     </form>
                   )}
+                  {can("job.enqueue") && (
+                    <div className="fleet-enqueue-bar">
+                      <div>
+                        <b>FLEET BATCH ENQUEUE</b>
+                        <small>Queue all active, authorized assets in one step (automatically skips assets with an in-flight job).</small>
+                      </div>
+                      <div className="header-actions">
+                        <select className="toolbar-select" aria-label="Fleet queue environment filter" value={bulkJobEnv} onChange={(event) => setBulkJobEnv(event.target.value)} disabled={busy}>
+                          <option value="">All environments</option>
+                          <option value="production">Production only</option>
+                          <option value="staging">Staging only</option>
+                          <option value="development">Development only</option>
+                          <option value="lab">Lab only</option>
+                        </select>
+                        <button type="button" className="button-small" onClick={enqueueAllActiveJobs} disabled={busy || activeCount === 0}><Layers3 size={13} /> QUEUE ALL ACTIVE</button>
+                      </div>
+                    </div>
+                  )}
                   {jobs.length ? (
                     <div className="table-wrap"><table className="data-table"><thead><tr><th>TARGET / JOB</th><th>STATUS</th><th>ATTEMPTS</th><th>SCHEDULED</th><th>COMPLETED</th><th>LAST ERROR</th><th /></tr></thead><tbody>{jobs.map((job) => {
                       const canCancel = can("job.manage") && ["queued", "running"].includes(job.status);
@@ -1429,7 +1726,7 @@ export default function App() {
 
               {view === "findings" && (
                 <section className="panel page-panel">
-                  <div className="section-title-row"><PanelHeading eyebrow="EVIDENCE & RISK" title="Findings register" icon={<ShieldAlert size={15} />} /><div className="header-actions">{can("export.read") && <><button className="link-button" onClick={() => downloadSarif()} disabled={busy}><Download size={13} /> EXPORT SARIF</button><button className="link-button" onClick={() => downloadExport("findings")} disabled={busy}><Download size={13} /> EXPORT CSV</button></>}<span className="data-count">{visibleFindings.length} MATCHING FINDINGS</span></div></div>
+                  <div className="section-title-row"><PanelHeading eyebrow="EVIDENCE & RISK" title="Findings register" icon={<ShieldAlert size={15} />} /><div className="header-actions">{can("remediation.write") && latest && (latest.findings?.length ?? 0) > 0 && <button className="button-small" onClick={() => bulkCreateRemediations(latest.id, severityFilter === "all" ? "info" : severityFilter)} disabled={busy}><Plus size={13} /> TRACK ALL LATEST</button>}{can("export.read") && <><button className="link-button" onClick={() => downloadSarif()} disabled={busy}><Download size={13} /> EXPORT SARIF</button><button className="link-button" onClick={() => downloadExport("findings")} disabled={busy}><Download size={13} /> EXPORT CSV</button></>}<span className="data-count">{visibleFindings.length} MATCHING FINDINGS</span></div></div>
                   <div className="page-toolbar"><div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search code, target or finding (press /)" /></div><select className="toolbar-select" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Informational</option></select></div>
                   {visibleFindings.length ? <div className="finding-list">{visibleFindings.map((finding, index) => {
                     const exists = remediations.some((task) => task.assessment_id === finding.assessmentId && task.finding_code === finding.code);
@@ -1447,11 +1744,47 @@ export default function App() {
                     <select className="toolbar-select" aria-label="Filter remediation status" value={remediationStatusFilter} onChange={(event) => setRemediationStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select>
                     <select className="toolbar-select" aria-label="Filter remediation severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
                   </div>
+                  {can("remediation.write") && visibleRemediations.length > 0 && (
+                    <div className="bulk-task-bar">
+                      <label className="poll-toggle">
+                        <input
+                          type="checkbox"
+                          checked={visibleRemediations.every((t) => selectedTaskIds.includes(t.id))}
+                          onChange={(event) => {
+                            if (event.target.checked) {
+                              setSelectedTaskIds(Array.from(new Set([...selectedTaskIds, ...visibleRemediations.map((t) => t.id)])));
+                            } else {
+                              const vis = new Set(visibleRemediations.map((t) => t.id));
+                              setSelectedTaskIds((prev) => prev.filter((id) => !vis.has(id)));
+                            }
+                          }}
+                        />
+                        {selectedTaskIds.length ? `${selectedTaskIds.length} SELECTED` : "SELECT VISIBLE"}
+                      </label>
+                      {selectedTaskIds.length > 0 && (
+                        <div className="header-actions">
+                          <button type="button" className="table-action" disabled={busy} onClick={() => bulkUpdateRemediationStatus("in_progress")}>→ IN PROGRESS</button>
+                          <button type="button" className="table-action" disabled={busy} onClick={() => bulkUpdateRemediationStatus("resolved")}>→ RESOLVED</button>
+                          <button type="button" className="table-action" disabled={busy} onClick={() => bulkUpdateRemediationStatus("accepted")}>→ ACCEPTED</button>
+                          <button type="button" className="link-button" disabled={busy} onClick={() => setSelectedTaskIds([])}>CLEAR</button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {visibleRemediations.length ? <div className="task-list">{visibleRemediations.map((task) => {
                     const overdue = ["open", "in_progress"].includes(task.status) && Boolean(task.due_at && new Date(task.due_at).getTime() < Date.now());
                     return (
                       <div className={"task-card-wrap " + (overdue ? "task-overdue" : "")} key={task.id}>
                         <div className="task-row">
+                          {can("remediation.write") && (
+                            <input
+                              type="checkbox"
+                              className="task-checkbox"
+                              aria-label={"Select task " + task.finding_code}
+                              checked={selectedTaskIds.includes(task.id)}
+                              onChange={() => toggleTaskSelection(task.id)}
+                            />
+                          )}
                           <div className={"task-severity " + severityClass(task.severity)}><ClipboardCheck size={16} /></div>
                           <div className="task-main">
                             <div className="task-chip-row"><code>{task.finding_code}</code><span className={"severity-chip " + severityClass(task.severity)}>{task.severity}</span>{overdue && <span className="overdue-badge">OVERDUE</span>}</div>
@@ -1684,6 +2017,20 @@ export default function App() {
                           )}
                         </article>
                       </div>
+                      <div className="metrics-panel">
+                        <div className="diag-card-head">
+                          <b>PROMETHEUS / OPENMETRICS EXPOSITION (<code>/api/v1/metrics</code>)</b>
+                          <div className="header-actions">
+                            <button type="button" className="table-action" onClick={() => showMetrics ? setShowMetrics(false) : loadPrometheusMetrics()} disabled={busy}><Activity size={12} /> {showMetrics ? "HIDE SNAPSHOT" : "LOAD LIVE METRICS"}</button>
+                            <button type="button" className="table-action" onClick={downloadPrometheusMetrics} disabled={busy}><Download size={12} /> .PROM</button>
+                          </div>
+                        </div>
+                        {showMetrics && metricsText ? (
+                          <pre className="metrics-code">{metricsText}</pre>
+                        ) : (
+                          <small className="metrics-hint">Scrape <code>GET /api/v1/metrics</code> with an <code>auditor</code>, <code>analyst</code> or <code>admin</code> API key from Prometheus, Grafana Agent, or Datadog.</small>
+                        )}
+                      </div>
                     </>
                   ) : <EmptyState icon={<Cpu size={23} />} title="Diagnostics unavailable" text="Click Refresh to load live runtime telemetry from the API server." />}
                 </section>
@@ -1718,7 +2065,12 @@ export default function App() {
                         <td><b>{credential.label}</b><br /><code>{credential.key_prefix}…</code></td><td><span className="env-chip">{credential.role.replace("_", " ")}</span></td>
                         <td>{dateTimeLabel(credential.created_at)}</td><td>{dateTimeLabel(credential.last_used_at)}</td><td>{dateTimeLabel(credential.expires_at)}</td>
                         <td><span className={"credential-state " + (active ? "active" : "inactive")}>{credential.revoked_at ? "REVOKED" : expired ? "EXPIRED" : "ACTIVE"}</span></td>
-                        <td><button className="table-action" disabled={busy || !active || credential.id === identity?.credential_id} onClick={() => revokeCredential(credential)}>REVOKE</button></td>
+                        <td>
+                          <div className="table-action-group">
+                            <button className="table-action" disabled={busy || Boolean(credential.revoked_at)} onClick={() => rotateCredential(credential)}><RotateCcw size={12} /> ROTATE</button>
+                            <button className="table-action danger" disabled={busy || !active || credential.id === identity?.credential_id} onClick={() => revokeCredential(credential)}>REVOKE</button>
+                          </div>
+                        </td>
                       </tr>;
                     })}</tbody>
                   </table></div> : <EmptyState icon={<KeyRound size={22} />} title="No managed credentials" text="Create a scoped service key for an integration, analyst or audit workflow." /> }
@@ -1884,34 +2236,44 @@ function RiskTrendChart({ assessments, selectedId, onSelect }: { assessments: As
   );
 }
 function AssessmentEvidencePanel({
-  assessment, canExport, busy, onExportMd, onExportJson, onExportSarif,
+  assessment, canExport, canCreateTasks, busy, onExportMd, onExportJson, onExportSarif, onBulkCreateTasks,
 }: {
   assessment: Assessment;
   canExport: boolean;
+  canCreateTasks: boolean;
   busy: boolean;
   onExportMd: () => void;
   onExportJson: () => void;
   onExportSarif: () => void;
+  onBulkCreateTasks: () => void;
 }) {
   const tls = (assessment.evidence?.tls ?? {}) as Record<string, unknown>;
   const web = (assessment.evidence?.web ?? {}) as Record<string, unknown>;
   const dns = (assessment.evidence?.dns ?? {}) as Record<string, unknown>;
+  const riskExp = (assessment.evidence?.risk_explanation ?? {}) as Record<string, unknown>;
+  const drivers = Array.isArray(riskExp.drivers) ? (riskExp.drivers as { code: string; severity: string; weighted_points: number; confidence?: number }[]) : [];
   const observedHeaders = (web.observed_headers ?? {}) as Record<string, string>;
   const headerEntries = Object.entries(observedHeaders);
   return (
-    <div className="evidence-panel">
+    <div className="evidence-panel printable-report">
       <div className="section-title-row">
         <div>
           <span className="evidence-eyebrow">EVIDENCE INSPECTOR · {assessment.id}</span>
           <h3 className="evidence-title">{assessment.target} · Score {assessment.score}/100 <span className={"severity-chip " + severityClass(assessment.risk_level)}>{assessment.risk_level}</span></h3>
         </div>
-        {canExport && (
-          <div className="header-actions">
-            <button className="button-small" onClick={onExportMd} disabled={busy}><Download size={12} /> MARKDOWN (.MD)</button>
-            <button className="table-action" onClick={onExportJson} disabled={busy}><Download size={12} /> JSON</button>
-            <button className="table-action" onClick={onExportSarif} disabled={busy}><Download size={12} /> SARIF 2.1.0</button>
-          </div>
-        )}
+        <div className="header-actions no-print">
+          {canCreateTasks && (assessment.findings?.length ?? 0) > 0 && (
+            <button className="table-action" onClick={onBulkCreateTasks} disabled={busy}><Plus size={12} /> TRACK ALL FINDINGS</button>
+          )}
+          <button className="table-action" type="button" onClick={() => window.print()}><Printer size={12} /> PRINT / PDF</button>
+          {canExport && (
+            <>
+              <button className="button-small" onClick={onExportMd} disabled={busy}><Download size={12} /> MARKDOWN (.MD)</button>
+              <button className="table-action" onClick={onExportJson} disabled={busy}><Download size={12} /> JSON</button>
+              <button className="table-action" onClick={onExportSarif} disabled={busy}><Download size={12} /> SARIF 2.1.0</button>
+            </>
+          )}
+        </div>
       </div>
       <div className="diagnostics-grid">
         <article className="diag-card">
@@ -1936,6 +2298,29 @@ function AssessmentEvidencePanel({
             <div><dt>MTA-STS / TLS-RPT</dt><dd>{dns.mta_sts === true ? "MTA-STS ok" : dns.mta_sts === false ? "No MTA-STS" : "—"} · {dns.tls_rpt === true ? "TLS-RPT ok" : dns.tls_rpt === false ? "No TLS-RPT" : "—"}</dd></div>
           </dl>
         </article>
+      </div>
+      <div className="evidence-headers-box">
+        <b>RISK SCORE EXPLAINABILITY &amp; TOP DRIVERS</b>
+        <div className="risk-model-meta">
+          <span>Model: <code>{String(riskExp.model ?? "sentinel-exponential-v2")}</code></span>
+          {riskExp.raw_weighted_points !== undefined && <span>Weighted points: <b>{String(riskExp.raw_weighted_points)}</b></span>}
+          {riskExp.asset_criticality_multiplier !== undefined && <span>Criticality: <b>{String(riskExp.asset_criticality_multiplier)}×</b></span>}
+          {riskExp.unique_findings !== undefined && <span>Unique findings: <b>{String(riskExp.unique_findings)}</b></span>}
+        </div>
+        {drivers.length ? (
+          <div className="drivers-list">
+            {drivers.map((drv) => {
+              const maxPts = Math.max(1, drivers[0]?.weighted_points ?? 1);
+              return (
+                <div className="summary-bar-row" key={drv.code}>
+                  <code>{drv.code}</code>
+                  <div className="summary-bar-track"><i style={{ width: Math.round((drv.weighted_points / maxPts) * 100) + "%" }} /></div>
+                  <span>{drv.weighted_points} pts</span>
+                </div>
+              );
+            })}
+          </div>
+        ) : <p className="panel-intro">No weighted risk drivers recorded for this snapshot.</p>}
       </div>
       <div className="evidence-headers-box">
         <b>SANITIZED OBSERVED HTTP HEADERS ({headerEntries.length})</b>

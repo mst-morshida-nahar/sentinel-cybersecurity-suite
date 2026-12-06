@@ -31,6 +31,7 @@ CONTROL_CATALOG = [
             "CORS_WILDCARD_WITH_CREDENTIALS",
             "COOKIE_MISSING_SECURE_FLAG",
             "COOKIE_MISSING_HTTPONLY_FLAG",
+            "COOKIE_MISSING_SAMESITE",
         ],
         "operational": "HTTPS posture assessment",
     },

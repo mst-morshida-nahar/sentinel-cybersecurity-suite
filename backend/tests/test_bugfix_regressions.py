@@ -723,3 +723,102 @@ def test_https_probe_sanitizes_headers_and_separates_set_cookies():
     }
     assert "authorization" not in observed
     assert "x-internal-secret" not in observed
+
+
+def test_cookie_samesite_rule_and_portfolio_prometheus_renderers():
+    from app.services.controls import controls_for_findings
+    from app.services.exports import render_portfolio_markdown_report, render_prometheus_metrics
+    from app.services.security_headers import evaluate_security_headers
+
+    strict_headers = {
+        "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+        "permissions-policy": "geolocation=()",
+    }
+    missing = evaluate_security_headers(
+        strict_headers, set_cookies=["sid=secret-val-do-not-leak; Secure; HttpOnly"]
+    )
+    assert [f["code"] for f in missing] == ["COOKIE_MISSING_SAMESITE"]
+    assert "secret-val-do-not-leak" not in str(missing)
+
+    valid = evaluate_security_headers(
+        strict_headers, set_cookies=["sid=val; Secure; HttpOnly; SameSite=Strict"]
+    )
+    assert valid == []
+
+    mapped = {c["id"]: c for c in controls_for_findings(missing)}
+    assert "COOKIE_MISSING_SAMESITE" in mapped["SNT-WEB-01"]["matched_findings"]
+
+    now = datetime.now(UTC)
+    portfolio = render_portfolio_markdown_report(
+        assets=[
+            SimpleNamespace(
+                hostname="a.example.com",
+                owner="SecOps",
+                environment="production",
+                status="active",
+                authorization_expires_at=now + timedelta(days=5),
+            )
+        ],
+        assessments=[
+            SimpleNamespace(
+                target="a.example.com",
+                score=64,
+                risk_level="moderate",
+                findings=[{"code": "MISSING_CSP", "severity": "medium"}],
+                created_at=now,
+            )
+        ],
+        remediations=[
+            SimpleNamespace(
+                finding_code="MISSING_CSP",
+                severity="medium",
+                assignee="AppSec",
+                status="open",
+                due_at=now - timedelta(days=2),
+            )
+        ],
+        controls=[
+            {
+                "id": "SNT-WEB-01",
+                "family": "Secure configuration",
+                "title": "Headers",
+                "status": "attention",
+                "matched_findings": ["MISSING_CSP"],
+            }
+        ],
+        audit_integrity={"integrity_valid": True, "sealed_events": 12, "total_events": 12},
+        tool_version="0.7.0-pre",
+    )
+    assert "SENTINEL Executive Portfolio Security Briefing" in portfolio
+    assert "a.example.com" in portfolio
+    assert "EXPIRING SOON" in portfolio
+    assert "Overdue Remediation Tasks" in portfolio
+
+    prom = render_prometheus_metrics(
+        version="0.7.0-pre",
+        environment="test",
+        db_latency_ms=1.25,
+        migrations_synced=True,
+        asset_counts={"active": 3, "paused": 1},
+        expired_active_assets=0,
+        expiring_assets_14d=1,
+        assessments_total=5,
+        average_risk_score=32.5,
+        severity_counts={"high": 2, "medium": 4},
+        remediation_counts={"open": 2, "resolved": 3},
+        overdue_remediations=1,
+        job_counts={"queued": 1, "succeeded": 4},
+        active_credentials=2,
+        expiring_credentials_14d=0,
+        security_events_24h=7,
+        audit_chain_valid=True,
+        audit_events_total=19,
+    )
+    assert 'sentinel_info{version="0.7.0-pre",environment="test"} 1' in prom
+    assert 'sentinel_assets_total{status="active"} 3' in prom
+    assert "sentinel_security_events_24h_total 7" in prom
+    assert "sentinel_audit_chain_valid 1" in prom
