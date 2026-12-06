@@ -10,6 +10,18 @@ from app.services.security_headers import evaluate_security_headers
 def _tls_expiry_findings(days_remaining: int | None) -> list[dict]:
     if days_remaining is None or days_remaining > 30:
         return []
+    if days_remaining < 0:
+        return [
+            {
+                "code": "TLS_CERT_EXPIRED",
+                "title": "TLS certificate has expired",
+                "severity": "critical",
+                "category": "tls",
+                "confidence": 1.0,
+                "description": f"The certificate expired {abs(days_remaining)} day(s) ago.",
+                "recommendation": "Replace the expired certificate immediately and verify automated renewal.",
+            }
+        ]
     return [
         {
             "code": "TLS_CERT_EXPIRING",
@@ -48,9 +60,16 @@ async def assess_domain(
             "status_code": web_result["status_code"],
             "http_version": web_result["http_version"],
             "connected_address": web_result["connected_address"],
+            "observed_headers": web_result.get("observed_headers", {}),
+            "cookie_count": web_result.get("cookie_count", 0),
         }
         evidence["tls"] = web_result["tls"]
-        findings.extend(evaluate_security_headers(web_result["headers"]))
+        findings.extend(
+            evaluate_security_headers(
+                web_result["headers"],
+                set_cookies=web_result.get("set_cookies"),
+            )
+        )
         findings.extend(_tls_expiry_findings(web_result["tls"]["certificate_days_remaining"]))
     except HttpsProbeError as exc:
         findings.append(

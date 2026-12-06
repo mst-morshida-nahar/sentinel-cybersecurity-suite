@@ -2,6 +2,8 @@ import hashlib
 import json
 import logging
 import secrets
+import time
+from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,11 +11,11 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
-from sqlalchemy import desc, func, select, text
+from sqlalchemy import desc, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTasks
@@ -760,6 +762,67 @@ def update_asset(asset_id: str, payload: AssetUpdate, db: Session = Depends(get_
     return item
 
 
+@app.delete(
+    "/api/v1/assets/{asset_id}",
+    dependencies=[Depends(require_api_key)],
+)
+def delete_asset(asset_id: str, db: Session = Depends(get_db)):
+    """Remove an asset while preserving historical assessments and audit evidence."""
+    item = db.get(Asset, asset_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+
+    active_jobs = (
+        db.scalar(
+            select(func.count())
+            .select_from(AssessmentJob)
+            .where(
+                AssessmentJob.asset_id == item.id,
+                AssessmentJob.status.in_(("running", "cancel_requested")),
+            )
+        )
+        or 0
+    )
+    if active_jobs > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete an asset while an assessment job is actively running.",
+        )
+
+    now = datetime.now(UTC)
+    hostname = item.hostname
+    deleted_id = item.id
+    db.execute(
+        update(AssessmentJob)
+        .where(AssessmentJob.asset_id == deleted_id, AssessmentJob.status == "queued")
+        .values(
+            status="cancelled",
+            completed_at=now,
+            updated_at=now,
+            last_error="Cancelled because the registered asset was deleted.",
+        )
+    )
+    db.execute(
+        update(AssessmentJob).where(AssessmentJob.asset_id == deleted_id).values(asset_id=None)
+    )
+    db.execute(
+        update(RemediationTask).where(RemediationTask.asset_id == deleted_id).values(asset_id=None)
+    )
+    db.execute(update(Assessment).where(Assessment.asset_id == deleted_id).values(asset_id=None))
+    db.delete(item)
+    db.flush()
+    db.add(
+        record_audit_event(
+            db,
+            event_type="asset.deleted",
+            subject=hostname,
+            details=f"asset_id={deleted_id}; preserved_history=true",
+        )
+    )
+    db.commit()
+    return {"id": deleted_id, "hostname": hostname, "status": "deleted"}
+
+
 @app.post(
     "/api/v1/assets/{asset_id}/assessments",
     response_model=AssessmentResponse,
@@ -918,6 +981,92 @@ def export_assessment_sarif(assessment_id: str, db: Session = Depends(get_db)):
     )
 
 
+@app.get(
+    "/api/v1/assessments/{assessment_id}/report.md",
+    dependencies=[Depends(require_api_key)],
+)
+def export_assessment_markdown(assessment_id: str, db: Session = Depends(get_db)):
+    """Export an executive Markdown security posture briefing for one assessment."""
+    from app.services.exports import render_markdown_report
+
+    item = db.get(Assessment, assessment_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Assessment not found.")
+    linked_remediations = db.scalars(
+        select(RemediationTask)
+        .where(RemediationTask.assessment_id == item.id)
+        .order_by(desc(RemediationTask.updated_at))
+    ).all()
+    mapped_controls = controls_for_findings(item.findings or [])
+    report_content = render_markdown_report(
+        item,
+        controls=mapped_controls,
+        remediations=linked_remediations,
+        tool_version=app.version,
+    )
+    db.add(
+        record_audit_event(
+            db,
+            event_type="data.exported",
+            subject=item.target,
+            details=f"dataset=assessment; assessment_id={item.id}; format=markdown",
+        )
+    )
+    db.commit()
+    return Response(
+        content=report_content,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="sentinel-report-{item.id[:12]}.md"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get(
+    "/api/v1/assessments/{assessment_id}/report.json",
+    dependencies=[Depends(require_api_key)],
+)
+def export_assessment_json(assessment_id: str, db: Session = Depends(get_db)):
+    """Export a structured JSON assessment report with controls and remediations."""
+    from app.services.exports import render_json_report
+
+    item = db.get(Assessment, assessment_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Assessment not found.")
+    linked_remediations = db.scalars(
+        select(RemediationTask)
+        .where(RemediationTask.assessment_id == item.id)
+        .order_by(desc(RemediationTask.updated_at))
+    ).all()
+    mapped_controls = controls_for_findings(item.findings or [])
+    report_content = render_json_report(
+        item,
+        controls=mapped_controls,
+        remediations=linked_remediations,
+        tool_version=app.version,
+    )
+    db.add(
+        record_audit_event(
+            db,
+            event_type="data.exported",
+            subject=item.target,
+            details=f"dataset=assessment; assessment_id={item.id}; format=json",
+        )
+    )
+    db.commit()
+    return Response(
+        content=report_content,
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="sentinel-report-{item.id[:12]}.json"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.post(
     "/api/v1/assessments",
     response_model=AssessmentResponse,
@@ -1036,6 +1185,31 @@ def update_remediation(task_id: str, payload: RemediationUpdate, db: Session = D
     return item
 
 
+@app.delete(
+    "/api/v1/remediations/{task_id}",
+    dependencies=[Depends(require_api_key)],
+)
+def delete_remediation(task_id: str, db: Session = Depends(get_db)):
+    """Delete a remediation task and record the removal in the audit journal."""
+    item = db.get(RemediationTask, task_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Remediation task not found.")
+    task_code = item.finding_code
+    deleted_id = item.id
+    db.delete(item)
+    db.flush()
+    db.add(
+        record_audit_event(
+            db,
+            event_type="remediation.deleted",
+            subject=task_code,
+            details=f"task_id={deleted_id}",
+        )
+    )
+    db.commit()
+    return {"id": deleted_id, "finding_code": task_code, "status": "deleted"}
+
+
 @app.get("/api/v1/controls", dependencies=[Depends(require_api_key)])
 def read_control_catalog(db: Session = Depends(get_db)):
     assessments = db.scalars(
@@ -1079,12 +1253,24 @@ def audit_integrity(db: Session = Depends(get_db)):
 
 
 @app.get("/api/v1/audit", dependencies=[Depends(require_api_key)])
-def list_audit_events(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)):
-    events = db.scalars(
-        select(AuditEvent)
-        .order_by(desc(AuditEvent.sequence_no), desc(AuditEvent.created_at))
-        .limit(limit)
-    ).all()
+def list_audit_events(
+    limit: int = Query(default=50, ge=1, le=200),
+    event_type: str | None = Query(default=None, max_length=64),
+    subject: str | None = Query(default=None, max_length=120),
+    db: Session = Depends(get_db),
+):
+    statement = select(AuditEvent).order_by(
+        desc(AuditEvent.sequence_no), desc(AuditEvent.created_at)
+    )
+    if event_type and event_type.strip():
+        clean_type = (
+            event_type.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        statement = statement.where(AuditEvent.event_type.like(f"{clean_type}%", escape="\\"))
+    if subject and subject.strip():
+        clean_subj = subject.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        statement = statement.where(AuditEvent.subject.ilike(f"%{clean_subj}%", escape="\\"))
+    events = db.scalars(statement.limit(limit)).all()
     return [
         {
             "id": event.id,
@@ -1099,6 +1285,231 @@ def list_audit_events(limit: int = Query(default=50, ge=1, le=200), db: Session 
         }
         for event in events
     ]
+
+
+@app.get("/api/v1/security/summary", dependencies=[Depends(require_api_key)])
+def security_telemetry_summary(db: Session = Depends(get_db)):
+    """Aggregate retained defensive security signals by severity, rule and source IP."""
+    events = db.scalars(
+        select(AuditEvent)
+        .where(AuditEvent.event_type.like("security.%"))
+        .order_by(desc(AuditEvent.created_at), desc(AuditEvent.sequence_no))
+        .limit(1000)
+    ).all()
+    now = datetime.now(UTC)
+    cutoff_24h = now - timedelta(hours=24)
+    by_severity = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    by_rule: Counter[str] = Counter()
+    by_source: Counter[str] = Counter()
+    last_24h = 0
+
+    for event in events:
+        created = event.created_at
+        if created is not None:
+            aware = (
+                created.replace(tzinfo=UTC) if created.tzinfo is None else created.astimezone(UTC)
+            )
+            if aware >= cutoff_24h:
+                last_24h += 1
+        try:
+            details = json.loads(event.details)
+        except (TypeError, ValueError):
+            details = {}
+        sev = str(details.get("severity", event.result)).lower()
+        if sev in by_severity:
+            by_severity[sev] += 1
+        rule = str(details.get("rule_id") or event.event_type)
+        by_rule[rule] += 1
+        source = event.subject or "unknown"
+        by_source[source] += 1
+
+    return {
+        "total_events": len(events),
+        "last_24h_events": last_24h,
+        "by_severity": by_severity,
+        "by_rule": [{"rule_id": rule, "count": count} for rule, count in by_rule.most_common(10)],
+        "top_sources": [
+            {"source_ip": ip, "count": count} for ip, count in by_source.most_common(8)
+        ],
+    }
+
+
+@app.post("/api/v1/security/webhook/test", dependencies=[Depends(require_api_key)])
+async def test_security_webhook(db: Session = Depends(get_db)):
+    """Trigger a signed test alert through the DNS-pinned webhook pipeline."""
+    if not settings.security_alert_webhook_url or not settings.security_alert_webhook_secret:
+        raise HTTPException(
+            status_code=400,
+            detail="Security alert webhook URL and signing secret are not configured.",
+        )
+    now = datetime.now(UTC)
+    payload = {
+        "event_type": "security.webhook_test",
+        "rule_id": "WEBHOOK_TEST",
+        "severity": "info",
+        "observed_at": now.isoformat(),
+        "service": "sentinel-api",
+        "version": app.version,
+    }
+    delivered = False
+    error_class: str | None = None
+    try:
+        await deliver_security_webhook(
+            settings.security_alert_webhook_url,
+            settings.security_alert_webhook_secret,
+            payload,
+        )
+        delivered = True
+    except (httpx.HTTPError, ValueError) as exc:
+        error_class = type(exc).__name__
+
+    db.add(
+        record_audit_event(
+            db,
+            event_type="webhook.tested",
+            subject="alert-webhook",
+            result="success" if delivered else "failed",
+            details=f"delivered={str(delivered).lower()}"
+            + (f"; error_type={error_class}" if error_class else ""),
+        )
+    )
+    db.commit()
+    return {
+        "delivered": delivered,
+        "tested_at": now.isoformat(),
+        "detail": (
+            "Signed test webhook delivered to the validated public endpoint."
+            if delivered
+            else f"Webhook delivery failed ({error_class}). Verify HTTPS reachability and public DNS resolution."
+        ),
+    }
+
+
+@app.get("/api/v1/system/diagnostics", dependencies=[Depends(require_api_key)])
+def system_diagnostics(request: Request, db: Session = Depends(get_db)):
+    """Return non-sensitive live operational health and subsystem diagnostics."""
+    started = time.perf_counter()
+    db.execute(text("SELECT 1"))
+    db_latency_ms = round((time.perf_counter() - started) * 1000, 2)
+    dialect = db.get_bind().dialect.name
+
+    migration_current: str | None = None
+    migration_head: str | None = None
+    try:
+        from alembic.config import Config
+        from alembic.runtime.migration import MigrationContext
+        from alembic.script import ScriptDirectory
+
+        migration_config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        migration_head = ScriptDirectory.from_config(migration_config).get_current_head()
+        migration_current = MigrationContext.configure(db.connection()).get_current_revision()
+    except Exception:
+        migration_current = None
+
+    job_rows = db.execute(
+        select(AssessmentJob.status, func.count()).group_by(AssessmentJob.status)
+    ).all()
+    job_counts = {str(state): int(count) for state, count in job_rows}
+
+    now = datetime.now(UTC)
+    expiring_cutoff = now + timedelta(days=14)
+    total_creds = db.scalar(select(func.count()).select_from(ApiCredential)) or 0
+    active_creds = (
+        db.scalar(
+            select(func.count())
+            .select_from(ApiCredential)
+            .where(
+                ApiCredential.revoked_at.is_(None),
+                (ApiCredential.expires_at.is_(None)) | (ApiCredential.expires_at > now),
+            )
+        )
+        or 0
+    )
+    expiring_creds = (
+        db.scalar(
+            select(func.count())
+            .select_from(ApiCredential)
+            .where(
+                ApiCredential.revoked_at.is_(None),
+                ApiCredential.expires_at.is_not(None),
+                ApiCredential.expires_at > now,
+                ApiCredential.expires_at <= expiring_cutoff,
+            )
+        )
+        or 0
+    )
+    overdue_remediations = (
+        db.scalar(
+            select(func.count())
+            .select_from(RemediationTask)
+            .where(
+                RemediationTask.status.in_(("open", "in_progress")),
+                RemediationTask.due_at.is_not(None),
+                RemediationTask.due_at < now,
+            )
+        )
+        or 0
+    )
+    expired_assets = (
+        db.scalar(
+            select(func.count())
+            .select_from(Asset)
+            .where(Asset.status == "active", Asset.authorization_expires_at <= now)
+        )
+        or 0
+    )
+    limiter = getattr(request.app.state, "rate_limiter", None)
+    webhook_configured = bool(
+        settings.security_alert_webhook_url and settings.security_alert_webhook_secret
+    )
+    chain = verify_audit_chain(db)
+
+    return {
+        "service": "sentinel-api",
+        "version": app.version,
+        "environment": settings.environment,
+        "process_role": settings.process_role,
+        "timestamp": now.isoformat(),
+        "database": {
+            "status": "ok",
+            "dialect": dialect,
+            "latency_ms": db_latency_ms,
+            "migration_current": migration_current,
+            "migration_head": migration_head,
+            "migrations_synced": bool(migration_current and migration_current == migration_head),
+        },
+        "rate_limiter": {
+            "status": "active" if limiter is not None else "disabled",
+            "backend": "redis" if limiter is not None else "none",
+            "window_seconds": settings.rate_limit_window_seconds,
+            "max_pending_jobs": settings.max_pending_assessment_jobs,
+        },
+        "webhook": {
+            "configured": webhook_configured,
+            "dns_pinned": True,
+            "tls_minimum": "TLSv1.2",
+        },
+        "credentials": {
+            "total": total_creds,
+            "active": active_creds,
+            "expiring_within_14d": expiring_creds,
+        },
+        "jobs": job_counts,
+        "governance": {
+            "authorized_domains_count": len(settings.allowed_domain_list),
+            "authorized_domains": settings.allowed_domain_list,
+            "expired_active_assets": expired_assets,
+            "overdue_remediations": overdue_remediations,
+            "request_timeout_seconds": settings.request_timeout_seconds,
+            "max_assessment_records": settings.max_assessment_records,
+        },
+        "audit_chain": {
+            "integrity_valid": chain["integrity_valid"],
+            "verification_status": chain["verification_status"],
+            "total_events": chain["total_events"],
+            "sealed_events": chain["sealed_events"],
+        },
+    }
 
 
 @app.get("/api/v1/security/events", dependencies=[Depends(require_api_key)])

@@ -1181,3 +1181,269 @@ def test_asset_drift_and_sarif_and_security_csv_exports(client):
     assert "pending_job_count" in ov_data
     assert "dead_letter_job_count" in ov_data
     assert "expiring_authorization_count" in ov_data
+
+
+def test_operational_lifecycle_reports_diagnostics_filters_and_deletions(client, monkeypatch):
+    from app.models import AssessmentJob, Asset
+    from app.services.assessment_store import add_assessment_result
+
+    # 1. Create asset, assessment, remediation, and queued job.
+    created_asset = client.post(
+        "/api/v1/assets",
+        headers=API_HEADERS,
+        json={
+            "hostname": "ops.example.com",
+            "name": "Ops Portal",
+            "owner": "SRE Team",
+            "environment": "production",
+            "criticality": 1.2,
+            "authorization_expires_at": (datetime.now(UTC) + timedelta(days=45)).isoformat(),
+            "authorization_reference": "CHG-OPS-100",
+            "tags": ["tier-1", "public"],
+        },
+    )
+    assert created_asset.status_code == 201
+    asset_id = created_asset.json()["id"]
+
+    with SessionLocal() as db:
+        asset_obj = db.get(Asset, asset_id)
+        assessment = add_assessment_result(
+            db,
+            {
+                "target": "ops.example.com",
+                "status": "completed",
+                "score": 55,
+                "risk_level": "medium",
+                "findings": [
+                    {
+                        "code": "COOKIE_MISSING_SECURE_FLAG",
+                        "title": "Cookie without Secure flag",
+                        "severity": "medium",
+                        "category": "web-security",
+                        "description": "One Set-Cookie lacked Secure.",
+                        "recommendation": "Add Secure attribute.",
+                    }
+                ],
+                "evidence": {
+                    "tls": {
+                        "protocol": "TLSv1.3",
+                        "cipher_bits": 256,
+                        "certificate_days_remaining": 80,
+                    },
+                    "web": {
+                        "status_code": 200,
+                        "http_version": "HTTP/1.1",
+                        "connected_address": "93.184.216.34",
+                        "observed_headers": {"x-content-type-options": "nosniff"},
+                        "cookie_count": 1,
+                    },
+                    "dns": {
+                        "complete": True,
+                        "spf": False,
+                        "dmarc": False,
+                        "caa": False,
+                        "mx": False,
+                    },
+                },
+                "risk_explanation": {"summary": "Cookie hardening needed."},
+            },
+            asset=asset_obj,
+            max_records=100,
+        )
+        db.commit()
+        assessment_id = assessment.id
+
+    rem_res = client.post(
+        "/api/v1/remediations",
+        headers=API_HEADERS,
+        json={
+            "assessment_id": assessment_id,
+            "finding_code": "COOKIE_MISSING_SECURE_FLAG",
+            "assignee": "AppSec",
+        },
+    )
+    assert rem_res.status_code == 201
+    task_id = rem_res.json()["id"]
+
+    # 2. Markdown & JSON executive report exports.
+    md_res = client.get(f"/api/v1/assessments/{assessment_id}/report.md", headers=API_HEADERS)
+    assert md_res.status_code == 200
+    assert md_res.headers["content-type"].startswith("text/markdown")
+    assert md_res.headers["cache-control"] == "no-store"
+    assert md_res.headers["x-content-type-options"] == "nosniff"
+    assert "ops.example.com" in md_res.text
+    assert "COOKIE_MISSING_SECURE_FLAG" in md_res.text
+
+    json_res = client.get(f"/api/v1/assessments/{assessment_id}/report.json", headers=API_HEADERS)
+    assert json_res.status_code == 200
+    assert json_res.headers["content-type"].startswith("application/json")
+    assert json_res.headers["cache-control"] == "no-store"
+    report_doc = json_res.json()
+    assert report_doc["assessment"]["id"] == assessment_id
+    assert len(report_doc["remediations"]) == 1
+
+    assert (
+        client.get("/api/v1/assessments/does-not-exist/report.md", headers=API_HEADERS).status_code
+        == 404
+    )
+
+    # 3. System diagnostics endpoint.
+    diag = client.get("/api/v1/system/diagnostics", headers=API_HEADERS)
+    assert diag.status_code == 200
+    diag_data = diag.json()
+    assert diag_data["database"]["status"] == "ok"
+    assert diag_data["database"]["latency_ms"] >= 0
+    assert diag_data["webhook"]["dns_pinned"] is True
+    assert diag_data["webhook"]["tls_minimum"] == "TLSv1.2"
+    assert diag_data["audit_chain"]["integrity_valid"] is True
+
+    # 4. Security summary endpoint + webhook test endpoint (unconfigured -> 400, mocked -> 200).
+    sec_sum = client.get("/api/v1/security/summary", headers=API_HEADERS)
+    assert sec_sum.status_code == 200
+    sum_data = sec_sum.json()
+    assert set(sum_data["by_severity"].keys()) == {"critical", "high", "medium", "low"}
+    assert isinstance(sum_data["by_rule"], list)
+    assert isinstance(sum_data["top_sources"], list)
+
+    import app.main as main_module
+
+    unconf = client.post("/api/v1/security/webhook/test", headers=API_HEADERS)
+    assert unconf.status_code == 400
+
+    called_with = []
+
+    async def _fake_webhook(url, secret, payload):
+        called_with.append((url, secret, payload))
+
+    monkeypatch.setattr(
+        main_module.settings, "security_alert_webhook_url", "https://hooks.example.com/alert"
+    )
+    monkeypatch.setattr(main_module.settings, "security_alert_webhook_secret", "S" * 32)
+    monkeypatch.setattr(main_module, "deliver_security_webhook", _fake_webhook)
+    wh_ok = client.post("/api/v1/security/webhook/test", headers=API_HEADERS)
+    assert wh_ok.status_code == 200
+    assert wh_ok.json()["delivered"] is True
+    assert len(called_with) == 1
+
+    # Webhook test must log to audit (webhook.tested) without polluting intrusion signals.
+    wh_audit = client.get("/api/v1/audit?event_type=webhook.", headers=API_HEADERS)
+    assert wh_audit.status_code == 200
+    assert any(ev["event_type"] == "webhook.tested" for ev in wh_audit.json())
+    sec_events = client.get("/api/v1/security/events?limit=50", headers=API_HEADERS).json()
+    assert all(ev["event_type"] != "webhook.tested" for ev in sec_events)
+
+    # 5. Audit filtering with wildcard escaping.
+    filtered = client.get(
+        "/api/v1/audit?event_type=asset.&subject=ops.example.com", headers=API_HEADERS
+    )
+    assert filtered.status_code == 200
+    assert len(filtered.json()) >= 1
+    assert all(ev["event_type"].startswith("asset.") for ev in filtered.json())
+    escaped = client.get("/api/v1/audit?event_type=%25", headers=API_HEADERS)
+    assert escaped.status_code == 200
+    assert escaped.json() == []
+
+    # 6. Manual queue tick when empty vs with a queued job.
+    with SessionLocal() as db:
+        for job in db.query(AssessmentJob).filter(AssessmentJob.status == "queued").all():
+            job.status = "cancelled"
+        db.commit()
+
+    idle_tick = client.post("/api/v1/assessment-jobs/run-next", headers=API_HEADERS)
+    assert idle_tick.status_code == 200
+    assert idle_tick.json() == {"processed": False, "job": None}
+
+    queued = client.post(
+        "/api/v1/assessment-jobs",
+        headers={**API_HEADERS, "Idempotency-Key": "ops-run-next-key-001"},
+        json={"asset_id": asset_id},
+    )
+    assert queued.status_code in (200, 201, 202)
+    queued_id = queued.json()["id"]
+
+    async def _fake_assess(*args, **kwargs):
+        return {
+            "target": "ops.example.com",
+            "status": "completed",
+            "score": 10,
+            "risk_level": "low",
+            "findings": [],
+            "evidence": {"tls": {"protocol": "TLSv1.3"}, "web": {"status_code": 200}, "dns": {}},
+            "risk_explanation": {},
+        }
+
+    import app.worker as worker_module
+
+    monkeypatch.setattr(worker_module, "assess_domain", _fake_assess)
+    ran = client.post("/api/v1/assessment-jobs/run-next", headers=API_HEADERS)
+    assert ran.status_code == 200
+    ran_body = ran.json()
+    assert ran_body["processed"] is True
+    assert ran_body["job"]["id"] == queued_id
+    assert ran_body["job"]["status"] == "succeeded"
+    assert ran_body["job"]["assessment_id"] is not None
+
+    # 7. RBAC enforcement for read_only key on new mutating endpoints.
+    ro_key = client.post(
+        "/api/v1/credentials",
+        headers=API_HEADERS,
+        json={"label": "RO checker", "role": "read_only"},
+    ).json()["secret"]
+    ro_headers = {"X-API-Key": ro_key}
+    assert client.delete(f"/api/v1/assets/{asset_id}", headers=ro_headers).status_code == 403
+    assert client.delete(f"/api/v1/remediations/{task_id}", headers=ro_headers).status_code == 403
+    assert client.post("/api/v1/assessment-jobs/run-next", headers=ro_headers).status_code == 403
+    assert client.post("/api/v1/security/webhook/test", headers=ro_headers).status_code == 403
+    assert client.get("/api/v1/system/diagnostics", headers=ro_headers).status_code == 403
+
+    auditor_key = client.post(
+        "/api/v1/credentials",
+        headers=API_HEADERS,
+        json={"label": "Auditor checker", "role": "auditor"},
+    ).json()["secret"]
+    assert (
+        client.get("/api/v1/system/diagnostics", headers={"X-API-Key": auditor_key}).status_code
+        == 200
+    )
+
+    # 8. Delete asset: blocked with 409 while running, succeeds & preserves history otherwise.
+    queued2 = client.post(
+        "/api/v1/assessment-jobs",
+        headers={**API_HEADERS, "Idempotency-Key": "ops-cancel-on-delete-002"},
+        json={"asset_id": asset_id},
+    )
+    queued2_id = queued2.json()["id"]
+
+    with SessionLocal() as db:
+        j = db.get(AssessmentJob, queued2_id)
+        j.status = "running"
+        db.commit()
+    assert client.delete(f"/api/v1/assets/{asset_id}", headers=API_HEADERS).status_code == 409
+
+    with SessionLocal() as db:
+        j = db.get(AssessmentJob, queued2_id)
+        j.status = "queued"
+        db.commit()
+
+    del_asset = client.delete(f"/api/v1/assets/{asset_id}", headers=API_HEADERS)
+    assert del_asset.status_code == 200
+    assert del_asset.json()["status"] == "deleted"
+
+    with SessionLocal() as db:
+        j = db.get(AssessmentJob, queued2_id)
+        assert j.status == "cancelled"
+        assert j.asset_id is None
+    # Historical assessment remains accessible.
+    preserved = client.get(f"/api/v1/assessments/{assessment_id}/report.json", headers=API_HEADERS)
+    assert preserved.status_code == 200
+
+    # 9. Delete remediation task & verify 404 on repeat.
+    del_rem = client.delete(f"/api/v1/remediations/{task_id}", headers=API_HEADERS)
+    assert del_rem.status_code == 200
+    assert del_rem.json()["status"] == "deleted"
+    assert client.delete(f"/api/v1/remediations/{task_id}", headers=API_HEADERS).status_code == 404
+
+    # 10. Audit hash-chain remains completely valid after all operations.
+    integrity = client.get("/api/v1/audit/integrity", headers=API_HEADERS)
+    assert integrity.status_code == 200
+    assert integrity.json()["integrity_valid"] is True

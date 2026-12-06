@@ -55,7 +55,11 @@ def _finding(code: str, title: str, severity: str, description: str, recommendat
     }
 
 
-def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
+def evaluate_security_headers(
+    headers: dict[str, str],
+    *,
+    set_cookies: list[str] | None = None,
+) -> list[dict]:
     normalized = {str(key).lower(): str(value) for key, value in headers.items()}
     findings: list[dict] = []
 
@@ -228,4 +232,53 @@ def evaluate_security_headers(headers: dict[str, str]) -> list[dict]:
                 "Remove unnecessary technology disclosure headers.",
             )
         )
+    acao = normalized.get("access-control-allow-origin", "").strip()
+    acac = normalized.get("access-control-allow-credentials", "").strip().lower()
+    if acao == "*" and acac == "true":
+        findings.append(
+            _finding(
+                "CORS_WILDCARD_WITH_CREDENTIALS",
+                "CORS combines wildcard origin with credentials",
+                "high",
+                "Access-Control-Allow-Origin is '*' alongside Access-Control-Allow-Credentials: true.",
+                "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins when credentials are permitted.",
+            )
+        )
+
+    cookie_headers = list(set_cookies or [])
+    if not cookie_headers and normalized.get("set-cookie"):
+        cookie_headers = [normalized["set-cookie"]]
+    if cookie_headers:
+        missing_secure = 0
+        missing_httponly = 0
+        for raw_cookie in cookie_headers:
+            # Inspect only semicolon-separated attribute flags; never store cookie values.
+            parts = raw_cookie.split(";")[1:]
+            flags = {
+                part.strip().split("=", 1)[0].strip().lower() for part in parts if part.strip()
+            }
+            if "secure" not in flags:
+                missing_secure += 1
+            if "httponly" not in flags:
+                missing_httponly += 1
+        if missing_secure:
+            findings.append(
+                _finding(
+                    "COOKIE_MISSING_SECURE_FLAG",
+                    "Response cookie omits the Secure attribute",
+                    "high",
+                    f"{missing_secure} Set-Cookie header(s) on the HTTPS response omit the Secure flag.",
+                    "Add the Secure attribute to cookies issued over HTTPS so they are never sent over plaintext HTTP.",
+                )
+            )
+        if missing_httponly:
+            findings.append(
+                _finding(
+                    "COOKIE_MISSING_HTTPONLY_FLAG",
+                    "Response cookie omits the HttpOnly attribute",
+                    "medium",
+                    f"{missing_httponly} Set-Cookie header(s) omit the HttpOnly flag.",
+                    "Mark session and authentication cookies HttpOnly unless client-side script access is explicitly required.",
+                )
+            )
     return findings

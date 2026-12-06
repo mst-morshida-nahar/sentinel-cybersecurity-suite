@@ -247,3 +247,30 @@ def retry_assessment_job(job_id: str, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(item)
     return item
+
+
+@router.post(
+    "/assessment-jobs/run-next",
+    dependencies=[Depends(require_api_key)],
+)
+async def run_next_assessment_job(db: Session = Depends(get_db)):
+    """Execute one due queued assessment job under the worker single-flight lock."""
+    from app.worker import process_one_job
+
+    # Release any read transaction opened during authentication before the worker
+    # opens its own session, avoiding SQLite lock contention and stale snapshots.
+    db.rollback()
+    processed_job_id = await process_one_job()
+    if processed_job_id is None:
+        return {"processed": False, "job": None}
+
+    db.expire_all()
+    item = db.get(AssessmentJob, processed_job_id)
+    if item is not None:
+        _record_job_event(db, "assessment.job.manual_tick", item)
+        db.commit()
+        db.refresh(item)
+    return {
+        "processed": True,
+        "job": AssessmentJobResponse.model_validate(item).model_dump(mode="json") if item else None,
+    }

@@ -1,16 +1,16 @@
 import type { CSSProperties, FormEvent, ReactNode } from "react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, ArrowUpRight, Bell, CalendarClock, CheckCircle2, Clock, Download,
-  ChevronDown, ChevronRight, CircleDot, ClipboardCheck, Database, Fingerprint,
-  GitCompareArrows, Globe2, KeyRound, Layers3, ListChecks, LockKeyhole, Pencil, Play, Plus,
-  Radar, RefreshCw, RotateCcw, ScanLine, Search, Server, Settings2, ShieldAlert, ShieldCheck,
-  CreditCard, Workflow, FileSearch, XCircle,
+  Activity, AlertTriangle, ArrowUpRight, Bell, CalendarClock, CheckCircle2, Clock, Cpu, Download,
+  ChevronDown, ChevronRight, CircleDot, ClipboardCheck, Database, Eye, FileText, Fingerprint,
+  GitCompareArrows, Globe2, KeyRound, Layers3, ListChecks, LockKeyhole, LogOut, Pencil, Play, Plus,
+  Radar, RefreshCw, RotateCcw, ScanLine, Search, Send, Server, Settings2, ShieldAlert, ShieldCheck,
+  CreditCard, Trash2, Upload, Workflow, FileSearch, XCircle, Zap,
 } from "lucide-react";
 
 const CyberScene = lazy(() => import("./components/CyberScene"));
 
-type View = "overview" | "assets" | "jobs" | "findings" | "remediations" | "controls" | "audit" | "security" | "secrets" | "credentials" | "plans";
+type View = "overview" | "assets" | "assessments" | "jobs" | "findings" | "remediations" | "controls" | "audit" | "security" | "secrets" | "diagnostics" | "credentials" | "plans";
 type Finding = {
   code: string; title: string; severity: string; description: string;
   recommendation: string; category?: string; confidence?: number;
@@ -77,6 +77,66 @@ type SecurityEventDetails = {
   user_agent?: string; request_id?: string; observed_at?: string;
   failure_count?: number; window_seconds?: number;
 };
+type SecuritySummary = {
+  total_events: number;
+  last_24h_events: number;
+  by_severity: { critical: number; high: number; medium: number; low: number };
+  by_rule: { rule_id: string; count: number }[];
+  top_sources: { source_ip: string; count: number }[];
+};
+type SystemDiagnostics = {
+  service: string;
+  version: string;
+  environment: string;
+  process_role: string;
+  timestamp: string;
+  database: {
+    status: string;
+    dialect: string;
+    latency_ms: number;
+    migration_current?: string | null;
+    migration_head?: string | null;
+    migrations_synced: boolean;
+  };
+  rate_limiter: {
+    status: string;
+    backend: string;
+    window_seconds: number;
+    max_pending_jobs: number;
+  };
+  webhook: {
+    configured: boolean;
+    dns_pinned: boolean;
+    tls_minimum: string;
+  };
+  credentials: {
+    total: number;
+    active: number;
+    expiring_within_14d: number;
+  };
+  jobs: Record<string, number>;
+  governance: {
+    authorized_domains_count: number;
+    authorized_domains: string[];
+    expired_active_assets: number;
+    overdue_remediations: number;
+    request_timeout_seconds: number;
+    max_assessment_records: number;
+  };
+  audit_chain: {
+    integrity_valid: boolean;
+    verification_status: string;
+    total_events: number;
+    sealed_events: number;
+  };
+};
+type LiveAlert = {
+  id: string;
+  severity: "critical" | "high" | "medium" | "info";
+  title: string;
+  detail: string;
+  targetView: View;
+};
 type SecurityEvent = {
   id: string; event_type: string; severity: string; source_ip: string;
   details: SecurityEventDetails; sequence_no?: number | null;
@@ -134,18 +194,21 @@ type PublicPlanCatalog = {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 const viewLabels: Record<View, string> = {
-  overview: "Command center", assets: "Asset inventory", jobs: "Job queue", findings: "Security findings",
+  overview: "Command center", assets: "Asset inventory", assessments: "Assessment reports",
+  jobs: "Job queue", findings: "Security findings",
   remediations: "Remediation queue", controls: "Control coverage",
-  audit: "Audit integrity", security: "Threat monitor", secrets: "Secret hygiene", credentials: "API access control",
+  audit: "Audit integrity", security: "Threat monitor", secrets: "Secret hygiene",
+  diagnostics: "System health", credentials: "API access control",
   plans: "Plans & access",
 };
 const navGroups = [
   { label: "OPERATIONS", items: [
     { id: "overview" as View, label: "Command center", icon: Radar },
     { id: "assets" as View, label: "Asset inventory", icon: Server },
+    { id: "assessments" as View, label: "Reports & evidence", icon: FileText },
     { id: "jobs" as View, label: "Job queue", icon: Clock },
     { id: "findings" as View, label: "Findings", icon: ShieldAlert },
-    { id: "security" as View, label: "Threat monitor", icon: Radar },
+    { id: "security" as View, label: "Threat monitor", icon: Activity },
     { id: "remediations" as View, label: "Remediation", icon: ListChecks },
     { id: "secrets" as View, label: "Secret hygiene", icon: Fingerprint },
   ]},
@@ -154,6 +217,7 @@ const navGroups = [
     { id: "audit" as View, label: "Audit integrity", icon: ClipboardCheck },
   ]},
   { label: "ADMINISTRATION", items: [
+    { id: "diagnostics" as View, label: "System health", icon: Cpu },
     { id: "credentials" as View, label: "API access control", icon: KeyRound },
   ]},
   { label: "ACCOUNT", items: [
@@ -161,9 +225,10 @@ const navGroups = [
   ]},
 ];
 const viewPermissions: Record<View, string> = {
-  overview: "dashboard.read", assets: "asset.read", jobs: "job.read", findings: "assessment.read",
+  overview: "dashboard.read", assets: "asset.read", assessments: "assessment.read",
+  jobs: "job.read", findings: "assessment.read",
   remediations: "remediation.read", controls: "controls.read", audit: "audit.read", security: "audit.read",
-  secrets: "secrets.scan", credentials: "credential.manage", plans: "plans.read",
+  secrets: "secrets.scan", diagnostics: "system.read", credentials: "credential.manage", plans: "plans.read",
 };
 
 function localDateTimeAfterDays(days: number) {
@@ -251,6 +316,12 @@ export default function App() {
   const [toastKind, setToastKind] = useState<"info" | "success" | "error">("info");
   const [overview, setOverview] = useState<Overview | null>(null);
   const [assets, setAssets] = useState<Asset[]>([]);
+  const [editingAssetId, setEditingAssetId] = useState<string | null>(null);
+  const [assetEditDraft, setAssetEditDraft] = useState({
+    name: "", owner: "", environment: "production", criticality: "1.0",
+    authorization_expires_at: "", authorization_reference: "", status: "active", tags: "",
+  });
+  const [selectedAssessmentId, setSelectedAssessmentId] = useState<string | null>(null);
   const [jobs, setJobs] = useState<AssessmentJob[]>([]);
   const [jobAssetId, setJobAssetId] = useState("");
   const [jobScheduledFor, setJobScheduledFor] = useState("");
@@ -258,8 +329,16 @@ export default function App() {
   const [activeDrift, setActiveDrift] = useState<AssetDrift | null>(null);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [taskDraft, setTaskDraft] = useState({ assignee: "", due_at: "", notes: "" });
+  const [remediationStatusFilter, setRemediationStatusFilter] = useState("all");
+  const [auditTypeFilter, setAuditTypeFilter] = useState("");
   const [securitySeverityFilter, setSecuritySeverityFilter] = useState("all");
+  const [securitySummary, setSecuritySummary] = useState<SecuritySummary | null>(null);
+  const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  const [showAlertsMenu, setShowAlertsMenu] = useState(false);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const secretFileInputRef = useRef<HTMLInputElement | null>(null);
   const [assessments, setAssessments] = useState<Assessment[]>([]);
   const [remediations, setRemediations] = useState<Remediation[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
@@ -304,6 +383,8 @@ export default function App() {
     setIdentity(null);
     setOverview(null);
     setAssets([]);
+    setEditingAssetId(null);
+    setSelectedAssessmentId(null);
     setJobs([]);
     setActiveDrift(null);
     setEditingTaskId(null);
@@ -311,12 +392,26 @@ export default function App() {
     setRemediations([]);
     setAuditEvents([]);
     setSecurityEvents([]);
+    setSecuritySummary(null);
+    setDiagnostics(null);
     setAuditIntegrity(null);
     setControls([]);
     setCredentials([]);
     setCreatedCredential(null);
     setSecretResult(null);
     setSecuritySeverityFilter("all");
+    setRemediationStatusFilter("all");
+    setAuditTypeFilter("");
+    setShowAlertsMenu(false);
+    setDismissedAlertIds([]);
+    setLastRefreshedAt(null);
+  }
+
+  function disconnect() {
+    setApiKey("");
+    clearSessionState();
+    setView("overview");
+    notify("Session disconnected. API key and telemetry were cleared from memory.", "info");
   }
 
   useEffect(() => {
@@ -325,7 +420,9 @@ export default function App() {
         setToast("");
         setActiveDrift(null);
         setEditingTaskId(null);
+        setEditingAssetId(null);
         setShowAssetForm(false);
+        setShowAlertsMenu(false);
         return;
       }
       if (event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -378,7 +475,23 @@ export default function App() {
 
   async function loadSecurityEvents(severity = securitySeverityFilter) {
     const query = severity === "all" ? "?limit=100" : "?limit=100&severity=" + encodeURIComponent(severity);
-    setSecurityEvents(await api<SecurityEvent[]>("/api/v1/security/events" + query));
+    const [events, summary] = await Promise.all([
+      api<SecurityEvent[]>("/api/v1/security/events" + query),
+      api<SecuritySummary>("/api/v1/security/summary"),
+    ]);
+    setSecurityEvents(events);
+    setSecuritySummary(summary);
+  }
+
+  async function loadAuditEvents(typeFilter = auditTypeFilter, subjectFilter = search) {
+    const params = new URLSearchParams({ limit: "100" });
+    if (typeFilter.trim()) params.set("event_type", typeFilter.trim());
+    if (subjectFilter.trim()) params.set("subject", subjectFilter.trim());
+    setAuditEvents(await api<AuditEvent[]>("/api/v1/audit?" + params.toString()));
+  }
+
+  async function loadDiagnostics() {
+    setDiagnostics(await api<SystemDiagnostics>("/api/v1/system/diagnostics"));
   }
 
   async function refreshData(identityOverride?: ApiIdentity) {
@@ -393,28 +506,42 @@ export default function App() {
     ]);
     setOverview(results[0]); setAssets(results[1]); setAssessments(results[2]);
     setRemediations(results[3]); setControls(results[4].controls);
+    if (results[2].length && (!selectedAssessmentId || !results[2].some((item) => item.id === selectedAssessmentId))) {
+      setSelectedAssessmentId(results[2][0].id);
+    }
     if (principal.role === "admin" || principal.permissions.includes("job.read")) {
       await loadJobs();
     } else {
       setJobs([]);
     }
+    if (principal.role === "admin" || principal.permissions.includes("system.read")) {
+      await loadDiagnostics();
+    } else {
+      setDiagnostics(null);
+    }
     if (principal.role === "admin" || principal.permissions.includes("audit.read")) {
       const severityQuery = securitySeverityFilter === "all"
         ? "?limit=100"
         : "?limit=100&severity=" + encodeURIComponent(securitySeverityFilter);
-      const [events, integrity, security] = await Promise.all([
+      const [events, integrity, security, summary] = await Promise.all([
         api<AuditEvent[]>("/api/v1/audit?limit=100"),
         api<AuditIntegrity>("/api/v1/audit/integrity"),
         api<SecurityEvent[]>("/api/v1/security/events" + severityQuery),
+        api<SecuritySummary>("/api/v1/security/summary"),
       ]);
-      setAuditEvents(events); setAuditIntegrity(integrity); setSecurityEvents(security);
-    } else { setAuditEvents([]); setAuditIntegrity(null); setSecurityEvents([]); }
+      setAuditEvents(events); setAuditIntegrity(integrity);
+      setSecurityEvents(security); setSecuritySummary(summary);
+    } else {
+      setAuditEvents([]); setAuditIntegrity(null);
+      setSecurityEvents([]); setSecuritySummary(null);
+    }
     if (principal.role === "admin" || principal.permissions.includes("credential.manage")) {
       await loadCredentials();
     } else {
       setCredentials([]);
       setCreatedCredential(null);
     }
+    setLastRefreshedAt(new Date().toISOString());
   }
 
   async function triggerDownload(path: string, filename: string, label: string) {
@@ -542,6 +669,126 @@ export default function App() {
       setView("remediations");
       notify("Remediation task created from the recorded finding.", "success");
     });
+  }
+
+  async function downloadAssessmentReport(assessmentId: string, format: "md" | "json") {
+    const ext = format === "md" ? "md" : "json";
+    await triggerDownload(
+      "/api/v1/assessments/" + assessmentId + "/report." + ext,
+      "sentinel-report-" + assessmentId.slice(0, 12) + "." + ext,
+      format === "md" ? "Markdown Briefing" : "JSON Report",
+    );
+  }
+
+  function startEditingAsset(asset: Asset) {
+    setEditingAssetId(asset.id);
+    setShowAssetForm(false);
+    setAssetEditDraft({
+      name: asset.name,
+      owner: asset.owner,
+      environment: asset.environment,
+      criticality: String(asset.criticality),
+      authorization_expires_at: toLocalDateTimeInput(asset.authorization_expires_at),
+      authorization_reference: asset.authorization_reference,
+      status: asset.status,
+      tags: (asset.tags || []).join(", "),
+    });
+    setView("assets");
+  }
+
+  async function saveAssetEdit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editingAssetId) return;
+    await runAction(async () => {
+      const target = assets.find((item) => item.id === editingAssetId);
+      const payload: Record<string, unknown> = {
+        name: assetEditDraft.name.trim(),
+        owner: assetEditDraft.owner.trim(),
+        environment: assetEditDraft.environment,
+        criticality: Number(assetEditDraft.criticality),
+        authorization_reference: assetEditDraft.authorization_reference.trim(),
+        status: assetEditDraft.status,
+        tags: assetEditDraft.tags.split(",").map((tag) => tag.trim()).filter(Boolean),
+      };
+      const originalLocal = target ? toLocalDateTimeInput(target.authorization_expires_at) : "";
+      if (assetEditDraft.authorization_expires_at && assetEditDraft.authorization_expires_at !== originalLocal) {
+        payload.authorization_expires_at = toRequiredIsoDate(
+          assetEditDraft.authorization_expires_at,
+          "Authorization expiry",
+        );
+      }
+      const updated = await api<Asset>("/api/v1/assets/" + editingAssetId, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      setEditingAssetId(null);
+      await refreshData();
+      notify("Updated asset authorization record for " + updated.hostname + ".", "success");
+    });
+  }
+
+  async function deleteAsset(asset: Asset) {
+    if (!window.confirm("Remove " + asset.hostname + " from the inventory? Historical assessments and audit records are preserved.")) return;
+    await runAction(async () => {
+      await api("/api/v1/assets/" + asset.id, { method: "DELETE" });
+      if (editingAssetId === asset.id) setEditingAssetId(null);
+      if (activeDrift?.asset_id === asset.id) setActiveDrift(null);
+      await refreshData();
+      notify("Removed " + asset.hostname + " while preserving historical evidence.", "success");
+    });
+  }
+
+  async function deleteRemediation(task: Remediation) {
+    if (!window.confirm("Delete remediation task for " + task.finding_code + "? This action is logged in the audit journal.")) return;
+    await runAction(async () => {
+      await api("/api/v1/remediations/" + task.id, { method: "DELETE" });
+      if (editingTaskId === task.id) setEditingTaskId(null);
+      await refreshData();
+      notify("Deleted remediation task " + task.finding_code + ".", "success");
+    });
+  }
+
+  async function runNextQueuedJob() {
+    await runAction(async () => {
+      const outcome = await api<{ processed: boolean; job: AssessmentJob | null }>(
+        "/api/v1/assessment-jobs/run-next",
+        { method: "POST" },
+      );
+      await refreshData();
+      if (outcome.processed && outcome.job) {
+        notify("Processed job " + outcome.job.id.slice(0, 8) + " for " + outcome.job.target + " (" + outcome.job.status + ").", "success");
+      } else {
+        notify("No due queued jobs are ready to execute right now.", "info");
+      }
+    });
+  }
+
+  async function sendTestWebhook() {
+    await runAction(async () => {
+      const res = await api<{ delivered: boolean; detail: string }>("/api/v1/security/webhook/test", { method: "POST" });
+      await refreshData();
+      notify(res.detail, res.delivered ? "success" : "error");
+    });
+  }
+
+  async function handleSecretFile(file: File | null | undefined) {
+    if (!file) return;
+    if (file.size > 262_144) {
+      notify("Selected file exceeds the 256 KB secret hygiene scan limit.", "error");
+      return;
+    }
+    try {
+      const text = await file.text();
+      setSecretText(text);
+      notify("Loaded " + file.name + " (" + file.size.toLocaleString() + " bytes) locally. Click SCAN AND REDACT to inspect.", "info");
+    } catch {
+      notify("Unable to read the selected file as UTF-8 text.", "error");
+    }
+  }
+
+  function openAssessmentInspector(assessmentId: string) {
+    setSelectedAssessmentId(assessmentId);
+    setView("assessments");
   }
 
   async function updateAssetStatus(asset: Asset, nextStatus: string) {
@@ -698,9 +945,16 @@ export default function App() {
     (finding.title + " " + finding.code + " " + finding.target).toLowerCase().includes(search.toLowerCase()),
   );
   const visibleAssets = assets.filter((asset) =>
-    (asset.hostname + " " + asset.name + " " + asset.owner + " " + asset.environment)
+    (asset.hostname + " " + asset.name + " " + asset.owner + " " + asset.environment + " " + (asset.tags || []).join(" "))
       .toLowerCase().includes(search.toLowerCase()),
   );
+  const visibleRemediations = remediations.filter((task) =>
+    (remediationStatusFilter === "all" || task.status === remediationStatusFilter) &&
+    (severityFilter === "all" || severityClass(task.severity) === severityFilter) &&
+    (task.finding_code + " " + task.title + " " + (task.assignee || "") + " " + (task.notes || ""))
+      .toLowerCase().includes(search.toLowerCase()),
+  );
+  const selectedAssessment = assessments.find((item) => item.id === selectedAssessmentId) ?? assessments[0] ?? null;
   const resolvedCount = remediations.filter((task) => task.status === "resolved").length;
   const activeCount = overview?.active_asset_count ?? assets.filter((asset) => asset.status === "active").length;
   const roleInitials = (identity?.role ?? "SA").slice(0, 2).toUpperCase();
@@ -708,6 +962,72 @@ export default function App() {
   const environmentLabel = assets.some((asset) => asset.environment === "production") ? "PRODUCTION SCOPE" : "LOCAL WORKSPACE";
   const can = (permission: string) => identity?.role === "admin" || Boolean(identity?.permissions.includes(permission));
   const visibleNavGroups = navGroups.map((group) => ({ ...group, items: group.items.filter((item) => item.id === "plans" || can(viewPermissions[item.id])) })).filter((group) => group.items.length > 0);
+
+  const liveAlerts = useMemo<LiveAlert[]>(() => {
+    if (!connected) return [];
+    const items: LiveAlert[] = [];
+    if (auditIntegrity && !auditIntegrity.integrity_valid && auditIntegrity.verification_status !== "empty") {
+      items.push({
+        id: "audit-" + auditIntegrity.verification_status,
+        severity: "critical",
+        title: "Audit hash-chain needs review",
+        detail: auditIntegrity.errors.length + " integrity error(s) detected in the journal.",
+        targetView: "audit",
+      });
+    }
+    const expiredAssets = assets.filter((asset) => asset.status === "active" && isAuthorizationExpired(asset.authorization_expires_at));
+    if (expiredAssets.length) {
+      items.push({
+        id: "expired-assets-" + expiredAssets.length,
+        severity: "high",
+        title: expiredAssets.length + " active asset authorization(s) expired",
+        detail: expiredAssets.slice(0, 2).map((a) => a.hostname).join(", ") + " cannot be assessed until renewed.",
+        targetView: "assets",
+      });
+    }
+    const expiringAssets = assets.filter((asset) => asset.status === "active" && isAuthorizationExpiringSoon(asset.authorization_expires_at));
+    if (expiringAssets.length) {
+      items.push({
+        id: "expiring-assets-" + expiringAssets.length,
+        severity: "medium",
+        title: expiringAssets.length + " authorization(s) expiring within 14 days",
+        detail: expiringAssets.slice(0, 2).map((a) => a.hostname).join(", "),
+        targetView: "assets",
+      });
+    }
+    const nowMs = Date.now();
+    const overdueTasks = remediations.filter((task) => ["open", "in_progress"].includes(task.status) && task.due_at && new Date(task.due_at).getTime() < nowMs);
+    if (overdueTasks.length) {
+      items.push({
+        id: "overdue-tasks-" + overdueTasks.length,
+        severity: "high",
+        title: overdueTasks.length + " overdue remediation task(s)",
+        detail: overdueTasks.slice(0, 2).map((t) => t.finding_code).join(", "),
+        targetView: "remediations",
+      });
+    }
+    const dlqJobs = jobs.filter((job) => job.status === "dead_letter" || job.status === "failed");
+    if (dlqJobs.length) {
+      items.push({
+        id: "failed-jobs-" + dlqJobs.length,
+        severity: "medium",
+        title: dlqJobs.length + " failed or dead-letter job(s)",
+        detail: "Review job errors and retry eligible targets in the queue.",
+        targetView: "jobs",
+      });
+    }
+    const severeSignals = securityEvents.filter((ev) => ev.severity === "critical" || ev.severity === "high");
+    if (severeSignals.length) {
+      items.push({
+        id: "sec-signals-" + severeSignals[0].id,
+        severity: severeSignals.some((ev) => ev.severity === "critical") ? "critical" : "high",
+        title: severeSignals.length + " high/critical intrusion signal(s)",
+        detail: "Latest from " + severeSignals[0].source_ip + " (" + (severeSignals[0].details.rule_id ?? severeSignals[0].event_type) + ").",
+        targetView: "security",
+      });
+    }
+    return items.filter((item) => !dismissedAlertIds.includes(item.id));
+  }, [connected, auditIntegrity, assets, remediations, jobs, securityEvents, dismissedAlertIds]);
 
   return (
     <div className="app-shell">
@@ -724,7 +1044,7 @@ export default function App() {
               {group.items.map((item) => {
                 const Icon = item.icon;
                 return (
-                  <button key={item.id} className={"nav-item " + (view === item.id ? "active" : "")} onClick={() => { setView(item.id); setSearch(""); if (item.id === "credentials") runAction(loadCredentials); if (item.id === "jobs") runAction(loadJobs); }}>
+                  <button key={item.id} className={"nav-item " + (view === item.id ? "active" : "")} onClick={() => { setView(item.id); setSearch(""); setShowAlertsMenu(false); if (item.id === "credentials") runAction(loadCredentials); if (item.id === "jobs") runAction(loadJobs); if (item.id === "diagnostics") runAction(loadDiagnostics); }}>
                     <Icon size={16} strokeWidth={1.8} /><span>{item.label}</span>
                     {item.id === "remediations" && remediations.some((task) => ["open", "in_progress"].includes(task.status)) && <i className="nav-indicator" />}
                     {item.id === "jobs" && hasInFlightJobs && <i className="nav-indicator" />}
@@ -750,8 +1070,36 @@ export default function App() {
           <div className="topbar-actions">
             <div className={"connection-pill " + (connected ? "online" : "offline")}><span />{connected ? "API CONNECTED" : "API DISCONNECTED"}</div>
             <div className="topbar-divider" />
-            <button className="top-icon-button" aria-label="Refresh" onClick={() => connected && runAction(refreshData)} disabled={!connected || busy}><RefreshCw size={15} /></button>
-            <button className="top-icon-button" aria-label="Notifications" onClick={() => notify("No notification service is configured in this release.")}><Bell size={15} /></button>
+            <button className="top-icon-button" aria-label="Refresh" onClick={() => connected && runAction(refreshData)} disabled={!connected || busy}><RefreshCw size={15} className={busy ? "spin" : ""} /></button>
+            <div className="alerts-menu-anchor">
+              <button className="top-icon-button" aria-label="Operational alerts" onClick={() => setShowAlertsMenu(!showAlertsMenu)}>
+                <Bell size={15} />
+                {liveAlerts.length > 0 && <span className="alert-count-badge">{liveAlerts.length}</span>}
+              </button>
+              {showAlertsMenu && (
+                <div className="alerts-popover" role="dialog" aria-label="Live operational alerts">
+                  <div className="alerts-popover-head">
+                    <b>OPERATIONAL ALERTS ({liveAlerts.length})</b>
+                    {liveAlerts.length > 0 && <button className="link-button" onClick={() => setDismissedAlertIds((prev) => [...prev, ...liveAlerts.map((a) => a.id)])}>MARK READ</button>}
+                  </div>
+                  {!connected ? (
+                    <p className="alerts-empty">Connect an API credential to monitor live security, authorization and queue alerts.</p>
+                  ) : liveAlerts.length ? (
+                    <div className="alerts-list">
+                      {liveAlerts.map((alert) => (
+                        <button key={alert.id} className="alert-item" onClick={() => { setView(alert.targetView); setShowAlertsMenu(false); }}>
+                          <span className={"severity-chip " + alert.severity}>{alert.severity}</span>
+                          <div><b>{alert.title}</b><small>{alert.detail}</small></div>
+                          <ArrowUpRight size={13} />
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="alerts-empty">All monitored operational signals look healthy.</p>
+                  )}
+                </div>
+              )}
+            </div>
             <div className="top-profile">{roleInitials}</div>
           </div>
         </header>
@@ -777,7 +1125,7 @@ export default function App() {
             </div>
             <div className="hero-right">
               <div className="environment-tag"><CircleDot size={11} /> {environmentLabel}</div>
-              <div className="hero-time"><span>LAST DATA REFRESH</span><b>{connected ? "LIVE API SNAPSHOT" : "AWAITING API CONNECTION"}</b></div>
+              <div className="hero-time"><span>LAST DATA REFRESH</span><b>{connected && lastRefreshedAt ? dateTimeLabel(lastRefreshedAt) : "AWAITING API CONNECTION"}</b></div>
               <div className="hero-health-list">
                 <div><span>IDENTITY GATE</span><b className={connected ? "state-online" : "state-locked"}>{connected ? "VERIFIED" : "LOCKED"}</b></div>
                 <div><span>SCOPE GATE</span><b className="state-online">ENFORCED</b></div>
@@ -791,6 +1139,7 @@ export default function App() {
             <div className="connect-text"><b>{connected ? "SENTINEL API session active" : "Connect the SENTINEL control plane"}</b><span>{connected ? "The API key remains in component memory and is never saved to browser storage." : "Authenticate with your local API key to load live inventory, assessments and governance data."}</span></div>
             <input aria-label="API key" type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} onKeyDown={(event) => event.key === "Enter" && connect()} placeholder="SENTINEL_API_KEY" />
             <button className="button-connect" onClick={connect} disabled={busy}>{busy ? <RefreshCw className="spin" size={14} /> : <ArrowUpRight size={14} />}{connected ? "RECONNECT" : "CONNECT API"}</button>
+            {connected && <button className="button-disconnect" type="button" onClick={disconnect} disabled={busy}><LogOut size={13} /> DISCONNECT</button>}
           </section>
 
           {toast && <div className={"toast-line " + toastKind}><span className="toast-icon">{toastKind === "error" ? <AlertTriangle size={14} /> : toastKind === "success" ? <CheckCircle2 size={14} /> : <Activity size={14} />}</span>{toast}<button onClick={() => setToast("")}>×</button></div>}
@@ -875,6 +1224,7 @@ export default function App() {
                               ))}
                             </div>
                           )}
+                          <button className="link-button inspect-latest-btn" onClick={() => openAssessmentInspector(latest.id)}>INSPECT FULL EVIDENCE <ArrowUpRight size={13} /></button>
                         </>
                       ) : <EmptyState icon={<Radar size={23} />} title="No assessment history" text="Register an asset and run its first authorized posture review." />}
                     </div>
@@ -908,6 +1258,28 @@ export default function App() {
                     </div>
                     <div className="form-footer"><p>Only domains inside the server-side allowlist can be registered. Expired authorization blocks the asset assessment endpoint.</p><button className="button-connect" disabled={busy}><ShieldCheck size={14} /> SAVE AUTHORIZATION RECORD</button></div>
                   </form>}
+                  {can("asset.write") && editingAssetId && (
+                    <form className="asset-form" onSubmit={saveAssetEdit}>
+                      <div className="form-heading">
+                        <div><span>EDIT &amp; RENEW AUTHORIZATION</span><b>{assets.find((a) => a.id === editingAssetId)?.hostname ?? "Managed asset"}</b></div>
+                        <button type="button" className="link-button" onClick={() => setEditingAssetId(null)}>CLOSE</button>
+                      </div>
+                      <div className="form-grid">
+                        <Field label="ASSET NAME" value={assetEditDraft.name} onChange={(v) => setAssetEditDraft({ ...assetEditDraft, name: v })} required />
+                        <Field label="RESPONSIBLE OWNER" value={assetEditDraft.owner} onChange={(v) => setAssetEditDraft({ ...assetEditDraft, owner: v })} required />
+                        <label className="field-label">ENVIRONMENT<select value={assetEditDraft.environment} onChange={(event) => setAssetEditDraft({ ...assetEditDraft, environment: event.target.value })}><option value="production">Production</option><option value="staging">Staging</option><option value="development">Development</option><option value="lab">Lab</option></select></label>
+                        <label className="field-label">ASSET CRITICALITY<select value={assetEditDraft.criticality} onChange={(event) => setAssetEditDraft({ ...assetEditDraft, criticality: event.target.value })}><option value="0.5">0.5 · Low</option><option value="0.8">0.8 · Moderate</option><option value="1.0">1.0 · Standard</option><option value="1.2">1.2 · High</option><option value="1.5">1.5 · Critical</option></select></label>
+                        <label className="field-label">AUTHORIZATION EXPIRES<input type="datetime-local" value={assetEditDraft.authorization_expires_at} onChange={(event) => setAssetEditDraft({ ...assetEditDraft, authorization_expires_at: event.target.value })} required /></label>
+                        <Field label="APPROVAL / CHANGE REFERENCE" value={assetEditDraft.authorization_reference} onChange={(v) => setAssetEditDraft({ ...assetEditDraft, authorization_reference: v })} required />
+                        <label className="field-label">STATUS<select value={assetEditDraft.status} onChange={(event) => setAssetEditDraft({ ...assetEditDraft, status: event.target.value })}><option value="active">Active</option><option value="paused">Paused</option><option value="inactive">Inactive</option></select></label>
+                        <Field label="TAGS · COMMA SEPARATED" value={assetEditDraft.tags} onChange={(v) => setAssetEditDraft({ ...assetEditDraft, tags: v })} placeholder="internet-facing, tier-1" />
+                      </div>
+                      <div className="form-footer">
+                        <button type="button" className="link-button" onClick={() => setAssetEditDraft({ ...assetEditDraft, authorization_expires_at: localDateTimeAfterDays(90) })}>+90 DAYS QUICK RENEW</button>
+                        <button className="button-connect" type="submit" disabled={busy}><CheckCircle2 size={14} /> UPDATE ASSET RECORD</button>
+                      </div>
+                    </form>
+                  )}
                   {activeDrift && (
                     <div className="drift-panel">
                       <div className="section-title-row">
@@ -944,7 +1316,54 @@ export default function App() {
                       )}
                     </div>
                   )}
-                  {visibleAssets.length ? <AssetTable rows={visibleAssets} onAssess={assessAsset} onQueue={can("job.enqueue") ? (asset) => enqueueAssessmentJobForAsset(asset.id) : undefined} onDrift={inspectAssetDrift} onStatusChange={can("asset.write") ? updateAssetStatus : undefined} busy={busy || !can("assessment.run")} queueBusy={busy || !can("job.enqueue")} /> : <EmptyState icon={<Database size={23} />} title="No matching assets" text="Register an authorized hostname to create its ownership and approval record." />}
+                  {visibleAssets.length ? <AssetTable rows={visibleAssets} onAssess={assessAsset} onQueue={can("job.enqueue") ? (asset) => enqueueAssessmentJobForAsset(asset.id) : undefined} onDrift={inspectAssetDrift} onEdit={can("asset.write") ? startEditingAsset : undefined} onDelete={can("asset.write") ? deleteAsset : undefined} onStatusChange={can("asset.write") ? updateAssetStatus : undefined} busy={busy || !can("assessment.run")} queueBusy={busy || !can("job.enqueue")} /> : <EmptyState icon={<Database size={23} />} title="No matching assets" text="Register an authorized hostname to create its ownership and approval record." />}
+                </section>
+              )}
+
+              {view === "assessments" && (
+                <section className="panel page-panel">
+                  <div className="section-title-row">
+                    <PanelHeading eyebrow="TELEMETRY & EXECUTIVE BRIEFINGS" title="Assessment reports and evidence" icon={<FileText size={15} />} />
+                    <div className="header-actions">
+                      {can("export.read") && <button className="link-button" onClick={() => downloadExport("assessments")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}
+                      <span className="data-count">{assessments.length} RETAINED REVIEWS</span>
+                    </div>
+                  </div>
+                  {assessments.length > 1 && <RiskTrendChart assessments={assessments} onSelect={(id) => setSelectedAssessmentId(id)} selectedId={selectedAssessment?.id ?? null} />}
+                  {assessments.length ? (
+                    <>
+                      <div className="table-wrap">
+                        <table className="data-table">
+                          <thead><tr><th>TARGET</th><th>OBSERVED</th><th>SCORE</th><th>RISK</th><th>FINDINGS</th><th>TLS</th><th>IP</th><th /></tr></thead>
+                          <tbody>
+                            {assessments.map((item) => {
+                              const tls = (item.evidence?.tls ?? {}) as Record<string, unknown>;
+                              const web = (item.evidence?.web ?? {}) as Record<string, unknown>;
+                              const isSelected = selectedAssessment?.id === item.id;
+                              return (
+                                <tr key={item.id} className={isSelected ? "row-selected" : ""}>
+                                  <td><b>{item.target}</b><br /><code>{item.id.slice(0, 12)}</code></td>
+                                  <td>{dateTimeLabel(item.created_at)}</td>
+                                  <td><b>{item.score}</b>/100</td>
+                                  <td><span className={"severity-chip " + severityClass(item.risk_level)}>{item.risk_level}</span></td>
+                                  <td>{(item.findings || []).length}</td>
+                                  <td><code>{String(tls.protocol ?? "—")}</code></td>
+                                  <td><code>{String(web.connected_address ?? "—")}</code></td>
+                                  <td>
+                                    <div className="table-action-group">
+                                      <button className="table-action" onClick={() => setSelectedAssessmentId(item.id)}><Eye size={12} /> {isSelected ? "OPEN" : "INSPECT"}</button>
+                                      {can("export.read") && <button className="table-action" disabled={busy} onClick={() => downloadAssessmentReport(item.id, "md")}><Download size={12} /> MD</button>}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {selectedAssessment && <AssessmentEvidencePanel assessment={selectedAssessment} canExport={can("export.read")} busy={busy} onExportMd={() => downloadAssessmentReport(selectedAssessment.id, "md")} onExportJson={() => downloadAssessmentReport(selectedAssessment.id, "json")} onExportSarif={() => downloadSarif(selectedAssessment.id)} />}
+                    </>
+                  ) : <EmptyState icon={<FileText size={23} />} title="No assessment reports yet" text="Run an assessment from the Command center or Asset inventory to inspect TLS certificates, DNS posture and sanitized HTTP headers." />}
                 </section>
               )}
 
@@ -954,6 +1373,7 @@ export default function App() {
                     <PanelHeading eyebrow="DURABLE ASYNC EXECUTION" title="Assessment job queue" icon={<Clock size={15} />} />
                     <div className="header-actions">
                       <label className="poll-toggle"><input type="checkbox" checked={jobAutoPoll} onChange={(event) => setJobAutoPoll(event.target.checked)} /> AUTO-POLL (5s)</label>
+                      {can("job.manage") && <button className="button-small" onClick={runNextQueuedJob} disabled={busy || !jobs.some((j) => j.status === "queued")}><Zap size={13} /> PROCESS NEXT JOB</button>}
                       <button className="link-button" onClick={() => runAction(loadJobs)} disabled={busy}><RefreshCw size={13} /> REFRESH QUEUE</button>
                     </div>
                   </div>
@@ -996,6 +1416,7 @@ export default function App() {
                             <div className="table-action-group">
                               {canCancel && <button className="table-action" disabled={busy} onClick={() => cancelJob(job)}><XCircle size={12} /> CANCEL</button>}
                               {canRetry && <button className="table-action" disabled={busy} onClick={() => retryJob(job)}><RotateCcw size={12} /> RETRY</button>}
+                              {job.assessment_id && <button className="table-action" disabled={busy} onClick={() => openAssessmentInspector(job.assessment_id!)}><Eye size={12} /> REPORT</button>}
                               {job.assessment_id && can("export.read") && <button className="table-action" disabled={busy} onClick={() => downloadSarif(job.assessment_id || undefined)}><Download size={12} /> SARIF</button>}
                             </div>
                           </td>
@@ -1012,43 +1433,52 @@ export default function App() {
                   <div className="page-toolbar"><div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search code, target or finding (press /)" /></div><select className="toolbar-select" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option><option value="info">Informational</option></select></div>
                   {visibleFindings.length ? <div className="finding-list">{visibleFindings.map((finding, index) => {
                     const exists = remediations.some((task) => task.assessment_id === finding.assessmentId && task.finding_code === finding.code);
-                    return <div className="finding-card" key={finding.assessmentId + finding.code + index}><div className={"finding-severity " + severityClass(finding.severity)}><AlertTriangle size={15} /></div><div className="finding-body"><div className="finding-meta"><code>{finding.code}</code><span>{finding.category ?? "security"}</span><span>{dateLabel(finding.createdAt)}</span></div><b>{finding.title}</b><p>{finding.description}</p><div className="finding-remediation"><b>RECOMMENDATION</b><span>{finding.recommendation}</span></div><small>{finding.target} · Confidence {Math.round((finding.confidence ?? 1) * 100)}%</small></div><div className="finding-actions"><span className={"severity-chip " + severityClass(finding.severity)}>{finding.severity}</span><button className="button-small" disabled={!can("remediation.write") || busy || exists} onClick={() => createRemediation(finding.assessmentId, finding.code)}><Plus size={13} /> {exists ? "TASK EXISTS" : "CREATE TASK"}</button></div></div>;
+                    return <div className="finding-card" key={finding.assessmentId + finding.code + index}><div className={"finding-severity " + severityClass(finding.severity)}><AlertTriangle size={15} /></div><div className="finding-body"><div className="finding-meta"><code>{finding.code}</code><span>{finding.category ?? "security"}</span><span>{dateLabel(finding.createdAt)}</span></div><b>{finding.title}</b><p>{finding.description}</p><div className="finding-remediation"><b>RECOMMENDATION</b><span>{finding.recommendation}</span></div><small>{finding.target} · Confidence {Math.round((finding.confidence ?? 1) * 100)}%</small></div><div className="finding-actions"><span className={"severity-chip " + severityClass(finding.severity)}>{finding.severity}</span><button className="button-small" disabled={!can("remediation.write") || busy || exists} onClick={() => createRemediation(finding.assessmentId, finding.code)}><Plus size={13} /> {exists ? "TASK EXISTS" : "CREATE TASK"}</button><button className="table-action" type="button" onClick={() => openAssessmentInspector(finding.assessmentId)}><Eye size={12} /> EVIDENCE</button></div></div>;
                   })}</div> : <EmptyState icon={<ShieldCheck size={23} />} title="No findings match this view" text="Run an authorized assessment or adjust the search and severity filter." />}
                 </section>
               )}
 
               {view === "remediations" && (
                 <section className="panel page-panel">
-                  <div className="section-title-row"><PanelHeading eyebrow="REMEDIATION LIFECYCLE" title="Action and ownership queue" icon={<Workflow size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("remediations")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<span className="data-count">{remediations.length} TRACKED TASKS</span></div></div>
-                  <div className="remediation-summary"><SummaryTile label="OPEN" value={remediations.filter((task) => task.status === "open").length} /><SummaryTile label="IN PROGRESS" value={remediations.filter((task) => task.status === "in_progress").length} /><SummaryTile label="RESOLVED" value={resolvedCount} /><SummaryTile label="ACCEPTED" value={remediations.filter((task) => task.status === "accepted").length} /></div>
-                  {remediations.length ? <div className="task-list">{remediations.map((task) => (
-                    <div className="task-card-wrap" key={task.id}>
-                      <div className="task-row">
-                        <div className={"task-severity " + severityClass(task.severity)}><ClipboardCheck size={16} /></div>
-                        <div className="task-main">
-                          <div><code>{task.finding_code}</code><span className={"severity-chip " + severityClass(task.severity)}>{task.severity}</span></div>
-                          <b>{task.title}</b>
-                          <p>{task.assignee || "Unassigned"} · Due {dateLabel(task.due_at)} · Task {task.id.slice(0, 8)}</p>
-                          {task.notes && editingTaskId !== task.id && <small className="task-notes-preview">{task.notes}</small>}
-                        </div>
-                        <div className="task-controls">
-                          {can("remediation.write") && <button className="table-action" type="button" disabled={busy} onClick={() => editingTaskId === task.id ? setEditingTaskId(null) : startEditingTask(task)}><Pencil size={12} /> {editingTaskId === task.id ? "CLOSE" : "EDIT"}</button>}
-                          <select className="task-status" value={task.status} onChange={(event) => updateRemediation(task, event.target.value)} disabled={!can("remediation.write") || busy}><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select>
-                        </div>
-                      </div>
-                      {editingTaskId === task.id && can("remediation.write") && (
-                        <div className="task-edit-drawer">
-                          <label className="field-label">ASSIGNEE<input value={taskDraft.assignee} onChange={(event) => setTaskDraft({ ...taskDraft, assignee: event.target.value })} placeholder="Platform Security" maxLength={120} /></label>
-                          <label className="field-label">DUE DATE (LEAVE EMPTY TO CLEAR)<input type="datetime-local" value={taskDraft.due_at} onChange={(event) => setTaskDraft({ ...taskDraft, due_at: event.target.value })} /></label>
-                          <label className="field-label task-notes-field">REMEDIATION NOTES<textarea rows={2} value={taskDraft.notes} onChange={(event) => setTaskDraft({ ...taskDraft, notes: event.target.value })} placeholder="Ticket reference, rollout plan or verification evidence…" maxLength={4000} /></label>
-                          <div className="task-edit-actions">
-                            <button className="link-button" type="button" onClick={() => setTaskDraft({ ...taskDraft, due_at: "" })} disabled={busy || !taskDraft.due_at}>CLEAR DUE DATE</button>
-                            <button className="button-small" type="button" onClick={() => saveRemediationDetails(task)} disabled={busy}><CheckCircle2 size={13} /> SAVE DETAILS</button>
+                  <div className="section-title-row"><PanelHeading eyebrow="REMEDIATION LIFECYCLE" title="Action and ownership queue" icon={<Workflow size={15} />} /><div className="header-actions">{can("export.read") && <button className="link-button" onClick={() => downloadExport("remediations")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}<span className="data-count">{visibleRemediations.length} / {remediations.length} TASKS</span></div></div>
+                  <div className="remediation-summary"><SummaryTile label="OPEN" value={remediations.filter((task) => task.status === "open").length} /><SummaryTile label="IN PROGRESS" value={remediations.filter((task) => task.status === "in_progress").length} /><SummaryTile label="RESOLVED" value={resolvedCount} /><SummaryTile label="OVERDUE" value={remediations.filter((task) => ["open", "in_progress"].includes(task.status) && task.due_at && new Date(task.due_at).getTime() < Date.now()).length} /></div>
+                  <div className="page-toolbar">
+                    <div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search code, title, assignee or notes (press /)" /></div>
+                    <select className="toolbar-select" aria-label="Filter remediation status" value={remediationStatusFilter} onChange={(event) => setRemediationStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select>
+                    <select className="toolbar-select" aria-label="Filter remediation severity" value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)}><option value="all">All severities</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select>
+                  </div>
+                  {visibleRemediations.length ? <div className="task-list">{visibleRemediations.map((task) => {
+                    const overdue = ["open", "in_progress"].includes(task.status) && Boolean(task.due_at && new Date(task.due_at).getTime() < Date.now());
+                    return (
+                      <div className={"task-card-wrap " + (overdue ? "task-overdue" : "")} key={task.id}>
+                        <div className="task-row">
+                          <div className={"task-severity " + severityClass(task.severity)}><ClipboardCheck size={16} /></div>
+                          <div className="task-main">
+                            <div className="task-chip-row"><code>{task.finding_code}</code><span className={"severity-chip " + severityClass(task.severity)}>{task.severity}</span>{overdue && <span className="overdue-badge">OVERDUE</span>}</div>
+                            <b>{task.title}</b>
+                            <p>{task.assignee || "Unassigned"} · Due {dateLabel(task.due_at)} · Task {task.id.slice(0, 8)}</p>
+                            {task.notes && editingTaskId !== task.id && <small className="task-notes-preview">{task.notes}</small>}
+                          </div>
+                          <div className="task-controls">
+                            {can("remediation.write") && <button className="table-action" type="button" disabled={busy} onClick={() => editingTaskId === task.id ? setEditingTaskId(null) : startEditingTask(task)}><Pencil size={12} /> {editingTaskId === task.id ? "CLOSE" : "EDIT"}</button>}
+                            <select className="task-status" value={task.status} onChange={(event) => updateRemediation(task, event.target.value)} disabled={!can("remediation.write") || busy}><option value="open">Open</option><option value="in_progress">In progress</option><option value="resolved">Resolved</option><option value="accepted">Accepted</option></select>
+                            {can("remediation.write") && <button className="table-action danger" type="button" aria-label={"Delete task " + task.finding_code} disabled={busy} onClick={() => deleteRemediation(task)}><Trash2 size={12} /></button>}
                           </div>
                         </div>
-                      )}
-                    </div>
-                  ))}</div> : <EmptyState icon={<ListChecks size={23} />} title="The remediation queue is empty" text="Open the Findings view and create tasks from findings you want to assign and track." />}
+                        {editingTaskId === task.id && can("remediation.write") && (
+                          <div className="task-edit-drawer">
+                            <label className="field-label">ASSIGNEE<input value={taskDraft.assignee} onChange={(event) => setTaskDraft({ ...taskDraft, assignee: event.target.value })} placeholder="Platform Security" maxLength={120} /></label>
+                            <label className="field-label">DUE DATE (LEAVE EMPTY TO CLEAR)<input type="datetime-local" value={taskDraft.due_at} onChange={(event) => setTaskDraft({ ...taskDraft, due_at: event.target.value })} /></label>
+                            <label className="field-label task-notes-field">REMEDIATION NOTES<textarea rows={2} value={taskDraft.notes} onChange={(event) => setTaskDraft({ ...taskDraft, notes: event.target.value })} placeholder="Ticket reference, rollout plan or verification evidence…" maxLength={4000} /></label>
+                            <div className="task-edit-actions">
+                              <button className="link-button" type="button" onClick={() => setTaskDraft({ ...taskDraft, due_at: "" })} disabled={busy || !taskDraft.due_at}>CLEAR DUE DATE</button>
+                              <button className="button-small" type="button" onClick={() => saveRemediationDetails(task)} disabled={busy}><CheckCircle2 size={13} /> SAVE DETAILS</button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}</div> : <EmptyState icon={<ListChecks size={23} />} title={remediations.length ? "No tasks match these filters" : "The remediation queue is empty"} text={remediations.length ? "Adjust the status, severity or search filter above." : "Open the Findings view and create tasks from findings you want to assign and track."} />}
                 </section>
               )}
 
@@ -1068,8 +1498,25 @@ export default function App() {
                     <div className="audit-banner-copy"><span>CHAIN VERIFICATION RESULT</span><b>{auditIntegrity?.integrity_valid ? "NO HASH-CHAIN MISMATCH DETECTED" : "AUDIT CHAIN REQUIRES REVIEW"}</b><small>{auditIntegrity?.assurance_note}</small></div>
                   </div>
                   <div className="audit-metrics"><SummaryTile label="TOTAL EVENTS" value={auditIntegrity?.total_events ?? 0} /><SummaryTile label="SEALED EVENTS" value={auditIntegrity?.sealed_events ?? 0} /><SummaryTile label="LEGACY UNSEALED" value={auditIntegrity?.legacy_unsealed_events ?? 0} /><SummaryTile label="INTEGRITY ERRORS" value={auditIntegrity?.errors.length ?? 0} /></div>
+                  <form className="page-toolbar" onSubmit={(event) => { event.preventDefault(); runAction(() => loadAuditEvents()); }}>
+                    <div className="search-box"><Search size={14} /><input ref={searchInputRef} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Filter by subject / hostname / IP (press /)" /></div>
+                    <select className="toolbar-select" aria-label="Filter audit event prefix" value={auditTypeFilter} onChange={(event) => { const next = event.target.value; setAuditTypeFilter(next); runAction(() => loadAuditEvents(next, search)); }}>
+                      <option value="">All event prefixes</option>
+                      <option value="asset.">asset.*</option>
+                      <option value="assessment.">assessment.*</option>
+                      <option value="assessment.job.">assessment.job.*</option>
+                      <option value="remediation.">remediation.*</option>
+                      <option value="security.">security.*</option>
+                      <option value="api_credential.">api_credential.*</option>
+                      <option value="data.">data.*</option>
+                      <option value="secrets.">secrets.*</option>
+                      <option value="webhook.">webhook.*</option>
+                    </select>
+                    <button className="button-small" type="submit" disabled={busy}>FILTER</button>
+                    {(auditTypeFilter || search) && <button className="link-button" type="button" disabled={busy} onClick={() => { setAuditTypeFilter(""); setSearch(""); runAction(() => loadAuditEvents("", "")); }}>RESET</button>}
+                  </form>
                   {auditIntegrity?.errors.map((error, index) => <div className="audit-error" key={index + "-" + error}><AlertTriangle size={13} />{error}</div>)}
-                  <div className="audit-event-list">{auditEvents.map((event) => <div className="audit-event" key={event.id}><div className="event-mark"><Activity size={14} /></div><div className="event-body"><b>#{event.sequence_no ?? "LEGACY"} · {event.event_type}</b><span>{event.subject || "System event"} · {event.details}</span><small>{dateTimeLabel(event.created_at)}</small></div><div className="event-hash"><span>{shortHash(event.event_hash)}</span><small>{event.event_hash ? "HASH SEALED" : "LEGACY RECORD"}</small></div></div>)}</div>
+                  {auditEvents.length ? <div className="audit-event-list">{auditEvents.map((event) => <div className="audit-event" key={event.id}><div className="event-mark"><Activity size={14} /></div><div className="event-body"><b>#{event.sequence_no ?? "LEGACY"} · {event.event_type}</b><span>{event.subject || "System event"} · {event.details}</span><small>{dateTimeLabel(event.created_at)}</small></div><div className="event-hash"><span>{shortHash(event.event_hash)}</span><small>{event.event_hash ? "HASH SEALED" : "LEGACY RECORD"}</small></div></div>)}</div> : <EmptyState icon={<Fingerprint size={22} />} title="No audit events match this filter" text="Clear the event type prefix or subject query to inspect recent sealed records." />}
                 </section>
               )}
 
@@ -1085,6 +1532,7 @@ export default function App() {
                         <option value="medium">Medium</option>
                         <option value="low">Low</option>
                       </select>
+                      {can("credential.manage") && diagnostics?.webhook.configured && <button className="button-small" onClick={sendTestWebhook} disabled={busy}><Send size={12} /> TEST WEBHOOK</button>}
                       {can("export.read") && <button className="link-button" onClick={() => downloadExport("security")} disabled={busy}><Download size={13} /> EXPORT CSV</button>}
                       <span className="data-count">{securityEvents.length} RECENT SIGNALS</span>
                       <button className="link-button" onClick={() => runAction(() => loadSecurityEvents())} disabled={busy}><RefreshCw size={13} /> REFRESH EVENTS</button>
@@ -1092,11 +1540,41 @@ export default function App() {
                   </div>
                   <p className="panel-intro">Defensive telemetry from requests reaching this SENTINEL deployment: decoy-path probes, API authentication failures, brute-force thresholds and rate-limit signals. Entries are drawn from the hash-linked audit journal. Source IPs identify network endpoints, not verified people.</p>
                   <div className="audit-metrics">
-                    <SummaryTile label="RECENT EVENTS" value={securityEvents.length} />
-                    <SummaryTile label="CRITICAL" value={securityEvents.filter((event) => event.severity === "critical").length} />
-                    <SummaryTile label="HIGH" value={securityEvents.filter((event) => event.severity === "high").length} />
-                    <SummaryTile label="AUTH FAILURES" value={securityEvents.filter((event) => event.event_type === "security.api_auth_failure" || event.event_type === "security.brute_force_detected").length} />
+                    <SummaryTile label="RETAINED SIGNALS" value={securitySummary?.total_events ?? securityEvents.length} />
+                    <SummaryTile label="LAST 24 HOURS" value={securitySummary?.last_24h_events ?? 0} />
+                    <SummaryTile label="CRITICAL / HIGH" value={(securitySummary?.by_severity.critical ?? 0) + (securitySummary?.by_severity.high ?? 0)} />
+                    <SummaryTile label="MEDIUM / LOW" value={(securitySummary?.by_severity.medium ?? 0) + (securitySummary?.by_severity.low ?? 0)} />
                   </div>
+                  {securitySummary && (securitySummary.by_rule.length > 0 || securitySummary.top_sources.length > 0) && (
+                    <div className="summary-split-grid">
+                      <div className="summary-subcard">
+                        <b>RULE DISTRIBUTION</b>
+                        {securitySummary.by_rule.map((entry) => {
+                          const maxCount = Math.max(1, securitySummary.by_rule[0]?.count ?? 1);
+                          return (
+                            <div className="summary-bar-row" key={entry.rule_id}>
+                              <code>{entry.rule_id}</code>
+                              <div className="summary-bar-track"><i style={{ width: Math.round((entry.count / maxCount) * 100) + "%" }} /></div>
+                              <span>{entry.count}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="summary-subcard">
+                        <b>TOP SOURCE ENDPOINTS</b>
+                        {securitySummary.top_sources.map((entry) => {
+                          const maxCount = Math.max(1, securitySummary.top_sources[0]?.count ?? 1);
+                          return (
+                            <div className="summary-bar-row" key={entry.source_ip}>
+                              <code>{entry.source_ip}</code>
+                              <div className="summary-bar-track"><i style={{ width: Math.round((entry.count / maxCount) * 100) + "%" }} /></div>
+                              <span>{entry.count}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   {securityEvents.length ? (
                     <div className="audit-event-list">
                       {securityEvents.map((event) => (
@@ -1122,12 +1600,92 @@ export default function App() {
               {view === "secrets" && can("secrets.scan") && (
                 <section className="panel page-panel">
                   <div className="section-title-row"><PanelHeading eyebrow="CREDENTIAL HYGIENE" title="Redacting secret pattern review" icon={<Fingerprint size={15} />} /><span className="neutral-chip">NO SOURCE RETENTION</span></div>
-                  <p className="panel-intro">Paste a bounded text snippet such as a configuration excerpt or code fragment. The API checks 12 high-signal credential patterns (GitHub classic &amp; fine-grained, AWS access &amp; STS, Slack, Stripe live, Google API, SendGrid, npm, PyPI, Supabase PAT, and PEM private keys), returns SHA-256 fingerprints with line numbers only, and never stores submitted text.</p>
-                  <form onSubmit={scanSecrets}>
-                    <label className="field-label">TEXT TO REVIEW · MAXIMUM 256 KB<textarea className="secret-input" value={secretText} onChange={(event) => setSecretText(event.target.value)} rows={8} maxLength={262144} placeholder={"# Paste a small configuration or code excerpt\nAPI_TOKEN=..."} /></label>
+                  <p className="panel-intro">Paste or drop a local text file (up to 256 KB) such as a configuration excerpt, `.env.example`, or code fragment. The API checks 12 high-signal credential patterns (GitHub classic &amp; fine-grained, AWS access &amp; STS, Slack, Stripe live, Google API, SendGrid, npm, PyPI, Supabase PAT, and PEM private keys), returns SHA-256 fingerprints with line numbers only, and never stores submitted text.</p>
+                  <form onSubmit={scanSecrets} onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); handleSecretFile(event.dataTransfer.files?.[0]); }}>
+                    <input ref={secretFileInputRef} type="file" hidden accept=".txt,.env,.yaml,.yml,.json,.toml,.ini,.cfg,.conf,.py,.js,.ts,.tsx,.sh,.md,.pem,.key" onChange={(event) => { handleSecretFile(event.target.files?.[0]); event.currentTarget.value = ""; }} />
+                    <div className="secret-upload-bar">
+                      <span>Load a local snippet (read in browser memory before scanning) or drag &amp; drop onto the editor below.</span>
+                      <div className="header-actions">
+                        <button type="button" className="table-action" onClick={() => secretFileInputRef.current?.click()} disabled={busy}><Upload size={12} /> LOAD LOCAL FILE</button>
+                        {secretText && <button type="button" className="link-button" onClick={() => { setSecretText(""); setSecretResult(null); }} disabled={busy}>CLEAR</button>}
+                      </div>
+                    </div>
+                    <label className="field-label">TEXT TO REVIEW · MAXIMUM 256 KB<textarea className="secret-input" value={secretText} onChange={(event) => setSecretText(event.target.value)} rows={8} maxLength={262144} placeholder={"# Paste or drop a small configuration or code excerpt\nAPI_TOKEN=..."} /></label>
                     <div className="secret-actions"><span>{new TextEncoder().encode(secretText).length.toLocaleString()} bytes · API payload is not retained</span><button className="button-connect" disabled={busy || !secretText.trim()}><FileSearch size={14} /> SCAN AND REDACT</button></div>
                   </form>
                   {secretResult && <div className="secret-results"><div className="secret-result-head"><b>{secretResult.finding_count} potential credential patterns</b><span>{secretResult.input_bytes.toLocaleString()} bytes examined · persisted: {String(secretResult.source_persisted)}</span></div><p>{secretResult.redaction_policy}</p>{secretResult.findings.length ? secretResult.findings.map((finding, index) => <div className="finding-card" key={finding.code + index}><div className={"finding-severity " + severityClass(finding.severity)}><KeyRound size={15} /></div><div className="finding-body"><b>{finding.title}</b><p>{finding.description}</p><div className="finding-remediation"><b>REMEDIATION</b><span>{finding.recommendation}</span></div><small>{String((finding as Finding & { evidence?: string }).evidence ?? "[REDACTED]")}</small></div><span className={"severity-chip " + severityClass(finding.severity)}>{finding.severity}</span></div>) : <EmptyState icon={<ShieldCheck size={22} />} title="No supported patterns detected" text="This result does not prove the source is free of secrets; the pattern catalog is intentionally limited." />}</div>}
+                </section>
+              )}
+
+              {view === "diagnostics" && can("system.read") && (
+                <section className="panel page-panel">
+                  <div className="section-title-row">
+                    <PanelHeading eyebrow="LIVE SUBSYSTEM TELEMETRY" title="System health and diagnostics" icon={<Cpu size={15} />} />
+                    <div className="header-actions">
+                      {can("credential.manage") && (
+                        <button className="button-small" onClick={sendTestWebhook} disabled={busy || !diagnostics?.webhook.configured}>
+                          <Send size={12} /> SEND TEST WEBHOOK
+                        </button>
+                      )}
+                      <button className="link-button" onClick={() => runAction(loadDiagnostics)} disabled={busy}><RefreshCw size={13} /> REFRESH</button>
+                    </div>
+                  </div>
+                  <p className="panel-intro">Non-sensitive runtime diagnostics reported directly by the active SENTINEL API control plane: database latency, Alembic schema alignment, rate-limiter backend, outbound DNS-pinned alert webhook readiness, credential hygiene and authorization scope.</p>
+                  {diagnostics ? (
+                    <>
+                      <div className="audit-metrics">
+                        <SummaryTile label="DB LATENCY (MS)" value={Math.round(diagnostics.database.latency_ms * 100) / 100} />
+                        <SummaryTile label="ACTIVE KEYS" value={diagnostics.credentials.active} />
+                        <SummaryTile label="EXPIRED ASSETS" value={diagnostics.governance.expired_active_assets} />
+                        <SummaryTile label="OVERDUE TASKS" value={diagnostics.governance.overdue_remediations} />
+                      </div>
+                      <div className="diagnostics-grid">
+                        <article className="diag-card">
+                          <div className="diag-card-head"><b>DATABASE &amp; SCHEMA</b><span className={"diag-pill " + (diagnostics.database.migrations_synced ? "ok" : "warn")}>{diagnostics.database.migrations_synced ? "SYNCED" : "CHECK"}</span></div>
+                          <dl className="diag-list">
+                            <div><dt>Status</dt><dd>{diagnostics.database.status.toUpperCase()}</dd></div>
+                            <div><dt>Dialect</dt><dd><code>{diagnostics.database.dialect}</code></dd></div>
+                            <div><dt>Probe latency</dt><dd>{diagnostics.database.latency_ms.toFixed(2)} ms</dd></div>
+                            <div><dt>Revision</dt><dd><code>{diagnostics.database.migration_current ?? "untracked"}</code></dd></div>
+                            <div><dt>Head</dt><dd><code>{diagnostics.database.migration_head ?? "unknown"}</code></dd></div>
+                          </dl>
+                        </article>
+                        <article className="diag-card">
+                          <div className="diag-card-head"><b>CONTROL PLANE &amp; RATE LIMITER</b><span className="diag-pill ok">{diagnostics.rate_limiter.status.toUpperCase()}</span></div>
+                          <dl className="diag-list">
+                            <div><dt>Service</dt><dd>{diagnostics.service} v{diagnostics.version}</dd></div>
+                            <div><dt>Environment</dt><dd>{diagnostics.environment} · {diagnostics.process_role}</dd></div>
+                            <div><dt>Limiter backend</dt><dd><code>{diagnostics.rate_limiter.backend}</code></dd></div>
+                            <div><dt>Window / Queue cap</dt><dd>{diagnostics.rate_limiter.window_seconds}s · {diagnostics.rate_limiter.max_pending_jobs} max</dd></div>
+                            <div><dt>Snapshot time</dt><dd>{dateTimeLabel(diagnostics.timestamp)}</dd></div>
+                          </dl>
+                        </article>
+                        <article className="diag-card">
+                          <div className="diag-card-head"><b>ALERT WEBHOOK PIPELINE</b><span className={"diag-pill " + (diagnostics.webhook.configured ? "ok" : "muted")}>{diagnostics.webhook.configured ? "CONFIGURED" : "UNCONFIGURED"}</span></div>
+                          <dl className="diag-list">
+                            <div><dt>Signing &amp; URL</dt><dd>{diagnostics.webhook.configured ? "HMAC-SHA256 active" : "Not set in env"}</dd></div>
+                            <div><dt>DNS pinning</dt><dd>{diagnostics.webhook.dns_pinned ? "Enabled (anti-SSRF)" : "Off"}</dd></div>
+                            <div><dt>Minimum TLS</dt><dd><code>{diagnostics.webhook.tls_minimum}</code></dd></div>
+                            <div><dt>Audit chain</dt><dd>{diagnostics.audit_chain.integrity_valid ? "Verified (" + diagnostics.audit_chain.sealed_events + " sealed)" : diagnostics.audit_chain.verification_status}</dd></div>
+                            <div><dt>Keys expiring ≤14d</dt><dd>{diagnostics.credentials.expiring_within_14d} of {diagnostics.credentials.total}</dd></div>
+                          </dl>
+                        </article>
+                        <article className="diag-card">
+                          <div className="diag-card-head"><b>GOVERNANCE &amp; SCOPE ALLOWLIST</b><span className="diag-pill ok">{diagnostics.governance.authorized_domains_count} PATTERNS</span></div>
+                          <dl className="diag-list">
+                            <div><dt>Probe timeout</dt><dd>{diagnostics.governance.request_timeout_seconds}s</dd></div>
+                            <div><dt>Retention cap</dt><dd>{diagnostics.governance.max_assessment_records.toLocaleString()} assessments</dd></div>
+                            <div><dt>Job states</dt><dd>{Object.keys(diagnostics.jobs).length ? Object.entries(diagnostics.jobs).map(([k, v]) => k + ": " + v).join(" · ") : "No jobs yet"}</dd></div>
+                          </dl>
+                          {diagnostics.governance.authorized_domains.length > 0 && (
+                            <div className="scope-chip-list">
+                              {diagnostics.governance.authorized_domains.map((domain) => <code key={domain}>{domain}</code>)}
+                            </div>
+                          )}
+                        </article>
+                      </div>
+                    </>
+                  ) : <EmptyState icon={<Cpu size={23} />} title="Diagnostics unavailable" text="Click Refresh to load live runtime telemetry from the API server." />}
                 </section>
               )}
 
@@ -1265,12 +1823,14 @@ function EmptyState({ icon, title, text, action }: { icon?: ReactNode; title: st
   return <div className="empty-state">{icon && <div className="empty-icon">{icon}</div>}<b>{title}</b><p>{text}</p>{action}</div>;
 }
 function AssetTable({
-  rows, onAssess, onQueue, onDrift, onStatusChange, busy, queueBusy = false,
+  rows, onAssess, onQueue, onDrift, onEdit, onDelete, onStatusChange, busy, queueBusy = false,
 }: {
   rows: Asset[];
   onAssess: (asset: Asset) => void;
   onQueue?: (asset: Asset) => void;
   onDrift?: (asset: Asset) => void;
+  onEdit?: (asset: Asset) => void;
+  onDelete?: (asset: Asset) => void;
   onStatusChange?: (asset: Asset, nextStatus: string) => void;
   busy: boolean;
   queueBusy?: boolean;
@@ -1279,8 +1839,117 @@ function AssetTable({
     const expired = isAuthorizationExpired(asset.authorization_expires_at);
     const expiringSoon = !expired && asset.status === "active" && isAuthorizationExpiringSoon(asset.authorization_expires_at);
     const actionable = asset.status === "active" && !expired;
-    return <tr key={asset.id}><td><div className="asset-name"><span><Globe2 size={14} /></span><div><b>{asset.name}</b><small>{asset.hostname}</small></div></div></td><td><span className="env-chip">{asset.environment}</span></td><td>{asset.owner}</td><td><span className="criticality-value">{asset.criticality.toFixed(1)}×</span></td><td><div className="auth-date"><CalendarClock size={12} /><span>{dateLabel(asset.authorization_expires_at)}</span>{expiringSoon && <span className="auth-expiring-badge">SOON</span>}</div><small className="auth-ref">{asset.authorization_reference}</small></td><td>{onStatusChange && !expired ? <select className="asset-status-select" aria-label={"Status for " + asset.hostname} value={asset.status} onChange={(event) => onStatusChange(asset, event.target.value)} disabled={busy}><option value="active">active</option><option value="paused">paused</option><option value="inactive">inactive</option></select> : <span className={"asset-status " + (expired ? "inactive" : asset.status)}><i />{expired ? "expired" : asset.status}</span>}</td><td><div className="table-action-group"><button className="table-action" onClick={() => onAssess(asset)} disabled={busy || !actionable}><ScanLine size={13} /> ASSESS</button>{onQueue && <button className="table-action" onClick={() => onQueue(asset)} disabled={queueBusy || !actionable}><Clock size={12} /> QUEUE</button>}{onDrift && <button className="table-action" onClick={() => onDrift(asset)} disabled={busy}><GitCompareArrows size={12} /> DRIFT</button>}</div></td></tr>;
+    return <tr key={asset.id}><td><div className="asset-name"><span><Globe2 size={14} /></span><div><b>{asset.name}</b><small>{asset.hostname}</small></div></div></td><td><span className="env-chip">{asset.environment}</span></td><td>{asset.owner}</td><td><span className="criticality-value">{asset.criticality.toFixed(1)}×</span></td><td><div className="auth-date"><CalendarClock size={12} /><span>{dateLabel(asset.authorization_expires_at)}</span>{expiringSoon && <span className="auth-expiring-badge">SOON</span>}</div><small className="auth-ref">{asset.authorization_reference}</small></td><td>{onStatusChange && !expired ? <select className="asset-status-select" aria-label={"Status for " + asset.hostname} value={asset.status} onChange={(event) => onStatusChange(asset, event.target.value)} disabled={busy}><option value="active">active</option><option value="paused">paused</option><option value="inactive">inactive</option></select> : <span className={"asset-status " + (expired ? "inactive" : asset.status)}><i />{expired ? "expired" : asset.status}</span>}</td><td><div className="table-action-group"><button className="table-action" onClick={() => onAssess(asset)} disabled={busy || !actionable}><ScanLine size={13} /> ASSESS</button>{onQueue && <button className="table-action" onClick={() => onQueue(asset)} disabled={queueBusy || !actionable}><Clock size={12} /> QUEUE</button>}{onDrift && <button className="table-action" onClick={() => onDrift(asset)} disabled={busy}><GitCompareArrows size={12} /> DRIFT</button>}{onEdit && <button className="table-action" aria-label={"Edit " + asset.hostname} onClick={() => onEdit(asset)} disabled={busy}><Pencil size={12} /> EDIT</button>}{onDelete && <button className="table-action danger" aria-label={"Delete " + asset.hostname} onClick={() => onDelete(asset)} disabled={busy}><Trash2 size={12} /></button>}</div></td></tr>;
   })}</tbody></table></div>;
+}
+function RiskTrendChart({ assessments, selectedId, onSelect }: { assessments: Assessment[]; selectedId: string | null; onSelect: (id: string) => void }) {
+  const ordered = [...assessments].slice(0, 20).reverse();
+  const width = 680;
+  const height = 148;
+  const padX = 28;
+  const padY = 18;
+  const plotW = width - padX * 2;
+  const plotH = height - padY * 2;
+  const points = ordered.map((item, idx) => {
+    const x = ordered.length === 1 ? padX + plotW / 2 : padX + (idx / (ordered.length - 1)) * plotW;
+    const clamped = Math.max(0, Math.min(100, item.score));
+    const y = padY + plotH - (clamped / 100) * plotH;
+    return { item, x, y };
+  });
+  const linePath = points.map((p, idx) => (idx === 0 ? "M" : "L") + p.x.toFixed(1) + "," + p.y.toFixed(1)).join(" ");
+  const areaPath = linePath + ` L${points[points.length - 1].x.toFixed(1)},${(padY + plotH).toFixed(1)} L${points[0].x.toFixed(1)},${(padY + plotH).toFixed(1)} Z`;
+  return (
+    <div className="trend-card">
+      <div className="trend-head">
+        <span>RISK SCORE TREND · LAST {ordered.length} ASSESSMENTS (LOWER IS SAFER)</span>
+        <small>Click any data point to open its evidence</small>
+      </div>
+      <svg className="trend-svg" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Assessment risk score trend chart">
+        {[0, 25, 50, 75, 100].map((tick) => {
+          const y = padY + plotH - (tick / 100) * plotH;
+          return <g key={tick}><line x1={padX} x2={width - padX} y1={y} y2={y} className="trend-grid-line" /><text x={4} y={y + 3} className="trend-axis-label">{tick}</text></g>;
+        })}
+        <path d={areaPath} className="trend-area" />
+        <path d={linePath} className="trend-line" />
+        {points.map(({ item, x, y }) => {
+          const active = item.id === selectedId;
+          return (
+            <circle key={item.id} cx={x} cy={y} r={active ? 6 : 4} className={"trend-dot " + severityClass(item.risk_level) + (active ? " active" : "")} onClick={() => onSelect(item.id)}>
+              <title>{item.target} · {item.score}/100 ({item.risk_level}) · {dateTimeLabel(item.created_at)}</title>
+            </circle>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+function AssessmentEvidencePanel({
+  assessment, canExport, busy, onExportMd, onExportJson, onExportSarif,
+}: {
+  assessment: Assessment;
+  canExport: boolean;
+  busy: boolean;
+  onExportMd: () => void;
+  onExportJson: () => void;
+  onExportSarif: () => void;
+}) {
+  const tls = (assessment.evidence?.tls ?? {}) as Record<string, unknown>;
+  const web = (assessment.evidence?.web ?? {}) as Record<string, unknown>;
+  const dns = (assessment.evidence?.dns ?? {}) as Record<string, unknown>;
+  const observedHeaders = (web.observed_headers ?? {}) as Record<string, string>;
+  const headerEntries = Object.entries(observedHeaders);
+  return (
+    <div className="evidence-panel">
+      <div className="section-title-row">
+        <div>
+          <span className="evidence-eyebrow">EVIDENCE INSPECTOR · {assessment.id}</span>
+          <h3 className="evidence-title">{assessment.target} · Score {assessment.score}/100 <span className={"severity-chip " + severityClass(assessment.risk_level)}>{assessment.risk_level}</span></h3>
+        </div>
+        {canExport && (
+          <div className="header-actions">
+            <button className="button-small" onClick={onExportMd} disabled={busy}><Download size={12} /> MARKDOWN (.MD)</button>
+            <button className="table-action" onClick={onExportJson} disabled={busy}><Download size={12} /> JSON</button>
+            <button className="table-action" onClick={onExportSarif} disabled={busy}><Download size={12} /> SARIF 2.1.0</button>
+          </div>
+        )}
+      </div>
+      <div className="diagnostics-grid">
+        <article className="diag-card">
+          <div className="diag-card-head"><b>TLS &amp; CERTIFICATE</b><span className={"diag-pill " + (tls.error ? "warn" : "ok")}>{String(tls.protocol ?? (tls.error ? "ERROR" : "UNKNOWN"))}</span></div>
+          <dl className="diag-list">
+            <div><dt>Cipher suite</dt><dd><code>{String(tls.cipher ?? "—")}{tls.cipher_bits ? ` (${tls.cipher_bits}-bit)` : ""}</code></dd></div>
+            <div><dt>Subject CN</dt><dd><code>{String(tls.subject_cn ?? "—")}</code></dd></div>
+            <div><dt>Issuer CN</dt><dd><code>{String(tls.issuer_cn ?? "—")}</code></dd></div>
+            <div><dt>SAN entries</dt><dd>{tls.san_count !== undefined && tls.san_count !== null ? String(tls.san_count) : "—"}</dd></div>
+            <div><dt>Days remaining</dt><dd>{tls.certificate_days_remaining !== undefined && tls.certificate_days_remaining !== null ? String(tls.certificate_days_remaining) + " days" : "—"}</dd></div>
+            <div><dt>Expires</dt><dd>{tls.certificate_expires_at ? dateTimeLabel(String(tls.certificate_expires_at)) : "—"}</dd></div>
+          </dl>
+        </article>
+        <article className="diag-card">
+          <div className="diag-card-head"><b>HTTP TRANSPORT &amp; DNS MATRIX</b><span className={"diag-pill " + (web.status_code ? "ok" : "muted")}>{String(web.http_version ?? "HTTP")} {String(web.status_code ?? "—")}</span></div>
+          <dl className="diag-list">
+            <div><dt>Connected IP</dt><dd><code>{String(web.connected_address ?? "—")}</code></dd></div>
+            <div><dt>Set-Cookie count</dt><dd>{web.cookie_count !== undefined && web.cookie_count !== null ? String(web.cookie_count) : "0"}</dd></div>
+            <div><dt>SPF</dt><dd>{dns.spf === true ? `Present (${String(dns.spf_record_count ?? 1)})` : dns.spf === false ? "Missing" : "—"}</dd></div>
+            <div><dt>DMARC</dt><dd>{dns.dmarc === true ? `Present (${String(dns.dmarc_policy ?? "policy set")})` : dns.dmarc === false ? "Missing" : "—"}</dd></div>
+            <div><dt>CAA / MX</dt><dd>{dns.caa === true ? `CAA (${String(dns.caa_source ?? "set")})` : dns.caa === false ? "No CAA" : "—"} · {dns.mx === true ? "MX ok" : dns.mx === false ? "No MX" : "—"}</dd></div>
+            <div><dt>MTA-STS / TLS-RPT</dt><dd>{dns.mta_sts === true ? "MTA-STS ok" : dns.mta_sts === false ? "No MTA-STS" : "—"} · {dns.tls_rpt === true ? "TLS-RPT ok" : dns.tls_rpt === false ? "No TLS-RPT" : "—"}</dd></div>
+          </dl>
+        </article>
+      </div>
+      <div className="evidence-headers-box">
+        <b>SANITIZED OBSERVED HTTP HEADERS ({headerEntries.length})</b>
+        {headerEntries.length ? (
+          <div className="table-wrap">
+            <table className="data-table compact-table">
+              <thead><tr><th>HEADER</th><th>OBSERVED VALUE (ALLOWLISTED)</th></tr></thead>
+              <tbody>{headerEntries.map(([name, val]) => <tr key={name}><td><code>{name}</code></td><td><code className="header-val-code">{val}</code></td></tr>)}</tbody>
+            </table>
+          </div>
+        ) : <p className="panel-intro">No allowlisted security headers were recorded in this snapshot (cookie values and credentials are never stored).</p>}
+      </div>
+    </div>
+  );
 }
 function Field({ label, value, onChange, placeholder, required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; required?: boolean }) {
   return <label className="field-label">{label}<input value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} required={required} /></label>;

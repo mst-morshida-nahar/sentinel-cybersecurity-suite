@@ -16,7 +16,49 @@ from app.services.scope import ScopeViolation, normalize_domain
 
 MAX_HEADER_BYTES = 65_536
 MAX_ADDRESSES = 16
-USER_AGENT = "SENTINEL-Defensive-Posture/0.2"
+USER_AGENT = "SENTINEL-Defensive-Posture/0.7"
+_OBSERVED_HEADER_ALLOWLIST = frozenset(
+    {
+        "strict-transport-security",
+        "content-security-policy",
+        "x-frame-options",
+        "x-content-type-options",
+        "referrer-policy",
+        "permissions-policy",
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "cross-origin-embedder-policy",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "cache-control",
+        "server",
+        "x-powered-by",
+    }
+)
+
+
+def _extract_common_name(entries: tuple | list | None) -> str | None:
+    if not entries:
+        return None
+    for rdn in entries:
+        for pair in rdn:
+            if len(pair) == 2 and pair[0] == "commonName":
+                return str(pair[1])[:200]
+    for rdn in entries:
+        for pair in rdn:
+            if len(pair) == 2 and pair[0] == "organizationName":
+                return str(pair[1])[:200]
+    return None
+
+
+def _sanitize_observed_headers(headers: dict[str, str]) -> dict[str, str]:
+    observed: dict[str, str] = {}
+    for key in sorted(_OBSERVED_HEADER_ALLOWLIST):
+        value = headers.get(key)
+        if value is not None:
+            cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+            observed[key] = cleaned[:512]
+    return observed
 
 
 class HttpsProbeError(RuntimeError):
@@ -30,7 +72,7 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _parse_response_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
+def _parse_response_headers(raw: bytes) -> tuple[int, str, dict[str, str], list[str]]:
     try:
         lines = raw.decode("iso-8859-1").split("\r\n")
         status_parts = lines[0].split(" ", 2)
@@ -41,6 +83,7 @@ def _parse_response_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
             raise ValueError
         http_version = status_parts[0]
         headers: dict[str, str] = {}
+        set_cookies: list[str] = []
         for line in lines[1:]:
             if not line:
                 break
@@ -51,10 +94,13 @@ def _parse_response_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
             if not key:
                 continue
             normalized_value = value.strip()
+            if key == "set-cookie":
+                set_cookies.append(normalized_value)
+                continue
             headers[key] = (
                 f"{headers[key]}, {normalized_value}" if key in headers else normalized_value
             )
-        return status_code, http_version, headers
+        return status_code, http_version, headers, set_cookies
     except (UnicodeDecodeError, ValueError, IndexError) as exc:
         raise HttpsProbeError("Target returned an invalid HTTP response header block.") from exc
 
@@ -89,7 +135,7 @@ async def _probe_one(hostname: str, address: str, deadline: float) -> dict:
         )
         if len(raw_headers) > MAX_HEADER_BYTES:
             raise HttpsProbeError("Target response headers exceed the configured safety limit.")
-        status_code, http_version, headers = _parse_response_headers(raw_headers)
+        status_code, http_version, headers, set_cookies = _parse_response_headers(raw_headers)
 
         tls_socket = writer.get_extra_info("ssl_object")
         if tls_socket is None:
@@ -102,13 +148,21 @@ async def _probe_one(hostname: str, address: str, deadline: float) -> dict:
             else None
         )
         cipher = tls_socket.cipher()
+        san_entries = certificate.get("subjectAltName") or ()
         return {
             "status_code": status_code,
             "http_version": http_version,
             "headers": headers,
+            "observed_headers": _sanitize_observed_headers(headers),
+            "set_cookies": set_cookies,
+            "cookie_count": len(set_cookies),
             "tls": {
                 "protocol": tls_socket.version(),
                 "cipher": cipher[0] if cipher else None,
+                "cipher_bits": cipher[2] if cipher and len(cipher) >= 3 else None,
+                "subject_cn": _extract_common_name(certificate.get("subject")),
+                "issuer_cn": _extract_common_name(certificate.get("issuer")),
+                "san_count": len(san_entries),
                 "certificate_expires_at": expiry.isoformat() if expiry else None,
                 "certificate_days_remaining": (expiry - datetime.now(UTC)).days if expiry else None,
             },

@@ -28,6 +28,9 @@ CONTROL_CATALOG = [
             "CSP_WILDCARD_SCRIPT_SOURCE",
             "REFERRER_POLICY_WEAK",
             "PERMISSIONS_POLICY_WILDCARD",
+            "CORS_WILDCARD_WITH_CREDENTIALS",
+            "COOKIE_MISSING_SECURE_FLAG",
+            "COOKIE_MISSING_HTTPONLY_FLAG",
         ],
         "operational": "HTTPS posture assessment",
     },
@@ -60,7 +63,7 @@ CONTROL_CATALOG = [
         "family": "Transport protection",
         "title": "TLS certificate lifecycle",
         "description": "Inspect certificate trust metadata and expiry using validated HTTPS transport.",
-        "mapped_findings": ["TLS_CERT_EXPIRING", "HTTPS_CHECK_FAILED"],
+        "mapped_findings": ["TLS_CERT_EXPIRED", "TLS_CERT_EXPIRING", "HTTPS_CHECK_FAILED"],
         "operational": "DNS-pinned HTTPS assessment",
     },
     {

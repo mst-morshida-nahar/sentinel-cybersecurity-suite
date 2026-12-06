@@ -497,3 +497,229 @@ def test_managed_api_key_last_used_update_is_throttled_without_row_lock():
             assert second_principal.credential_id == "cred-1"
             db.refresh(cred)
             assert cred.last_used_at == first_seen
+
+
+def test_security_headers_flags_cors_wildcard_credentials_and_cookie_attributes():
+    from app.services.controls import controls_for_findings
+    from app.services.security_headers import evaluate_security_headers
+
+    base_headers = {
+        "strict-transport-security": "max-age=63072000; includeSubDomains; preload",
+        "content-security-policy": "default-src 'self'",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "referrer-policy": "no-referrer",
+        "permissions-policy": "geolocation=()",
+        "access-control-allow-origin": "*",
+        "access-control-allow-credentials": "true",
+    }
+    opaque_value = "opaque-session-marker-never-echoed"
+    findings = evaluate_security_headers(
+        base_headers,
+        set_cookies=[
+            f"sid={opaque_value}; Path=/; SameSite=Lax",
+            "ok=1; Secure; HttpOnly; SameSite=Strict",
+        ],
+    )
+    codes = {item["code"] for item in findings}
+    assert "CORS_WILDCARD_WITH_CREDENTIALS" in codes
+    assert "COOKIE_MISSING_SECURE_FLAG" in codes
+    assert "COOKIE_MISSING_HTTPONLY_FLAG" in codes
+    # Cookie secret values must never appear in findings.
+    serialized = str(findings)
+    assert opaque_value not in serialized
+
+    # Wildcard CORS without credentials should not emit the high-severity CORS finding.
+    wildcard_only = dict(base_headers)
+    wildcard_only.pop("access-control-allow-credentials")
+    safe_findings = evaluate_security_headers(
+        wildcard_only,
+        set_cookies=["sid=val; Secure; HttpOnly; SameSite=Lax"],
+    )
+    safe_codes = {item["code"] for item in safe_findings}
+    assert "CORS_WILDCARD_WITH_CREDENTIALS" not in safe_codes
+    assert "COOKIE_MISSING_SECURE_FLAG" not in safe_codes
+    assert "COOKIE_MISSING_HTTPONLY_FLAG" not in safe_codes
+
+    # Verify SNT-WEB-01 & SNT-TLS-01 control mappings include all new Phase 3 codes.
+    mapped = controls_for_findings(
+        findings
+        + [
+            {
+                "code": "TLS_CERT_EXPIRED",
+                "title": "Expired TLS certificate",
+                "severity": "critical",
+                "category": "tls",
+            }
+        ]
+    )
+    by_id = {ctrl["id"]: ctrl for ctrl in mapped}
+    assert "CORS_WILDCARD_WITH_CREDENTIALS" in by_id["SNT-WEB-01"]["matched_findings"]
+    assert "COOKIE_MISSING_SECURE_FLAG" in by_id["SNT-WEB-01"]["matched_findings"]
+    assert "COOKIE_MISSING_HTTPONLY_FLAG" in by_id["SNT-WEB-01"]["matched_findings"]
+    assert "TLS_CERT_EXPIRED" in by_id["SNT-TLS-01"]["matched_findings"]
+
+
+def test_markdown_and_json_report_renderers_produce_structured_output():
+    import json
+
+    from app.services.exports import render_json_report, render_markdown_report
+
+    sample = SimpleNamespace(
+        id="assess-1234567890",
+        target="portal.example.com",
+        score=42,
+        risk_level="medium",
+        created_at=datetime.now(UTC),
+        findings=[
+            {
+                "code": "MISSING_HSTS",
+                "title": "Missing HSTS header",
+                "severity": "medium",
+                "category": "web-security",
+                "description": "HSTS was absent.",
+                "recommendation": "Enable Strict-Transport-Security.",
+            }
+        ],
+        evidence={
+            "tls": {
+                "protocol": "TLSv1.3",
+                "cipher": "TLS_AES_256_GCM_SHA384",
+                "cipher_bits": 256,
+                "subject_cn": "portal.example.com",
+                "issuer_cn": "Example CA",
+                "days_remaining": 60,
+            },
+            "web": {
+                "status_code": 200,
+                "connected_address": "93.184.216.34",
+                "observed_headers": {"x-content-type-options": "nosniff"},
+                "cookie_count": 1,
+            },
+            "dns": {"spf": ["v=spf1 -all"], "dmarc": ["v=DMARC1; p=reject"], "caa": [], "mx": []},
+        },
+        risk_explanation={"summary": "Moderate web header exposure."},
+    )
+    rems = [
+        SimpleNamespace(
+            id="rem-1",
+            finding_code="MISSING_HSTS",
+            title="Missing HSTS header",
+            severity="medium",
+            status="open",
+            assignee="SecOps",
+            due_at=None,
+            notes="Planned for sprint 12",
+        )
+    ]
+    md = render_markdown_report(sample, remediations=rems, tool_version="0.7.0-pre")
+    assert "portal.example.com" in md
+    assert "MISSING_HSTS" in md
+    assert "TLSv1.3" in md
+    assert "SecOps" in md
+
+    raw_json = render_json_report(sample, remediations=rems, tool_version="0.7.0-pre")
+    parsed = json.loads(raw_json)
+    assert parsed["schema"] == "sentinel.assessment.report.v1"
+    assert parsed["assessment"]["target"] == "portal.example.com"
+    assert parsed["assessment"]["score"] == 42
+    assert len(parsed["assessment"]["findings"]) == 1
+    assert len(parsed["remediations"]) == 1
+
+
+def test_posture_flags_expired_tls_certificate_as_critical():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from app.services.posture import assess_domain
+
+    fake_dns = {
+        "complete": True,
+        "spf": True,
+        "spf_record_count": 1,
+        "dmarc": True,
+        "dmarc_policy": "reject",
+        "caa": True,
+        "caa_source": "expired.example.com",
+        "mx": True,
+        "mta_sts": True,
+        "tls_rpt": True,
+    }
+    fake_web = {
+        "status_code": 200,
+        "http_version": "HTTP/1.1",
+        "connected_address": "93.184.216.34",
+        "headers": {
+            "strict-transport-security": "max-age=31536000; includeSubDomains",
+            "content-security-policy": "default-src 'self'",
+            "x-content-type-options": "nosniff",
+            "x-frame-options": "DENY",
+            "referrer-policy": "no-referrer",
+            "permissions-policy": "geolocation=()",
+        },
+        "observed_headers": {"x-content-type-options": "nosniff"},
+        "set_cookies": [],
+        "cookie_count": 0,
+        "tls": {
+            "protocol": "TLSv1.3",
+            "cipher": "TLS_AES_256_GCM_SHA384",
+            "cipher_bits": 256,
+            "subject_cn": "expired.example.com",
+            "issuer_cn": "Example CA",
+            "san_count": 1,
+            "certificate_expires_at": "2020-01-01T00:00:00+00:00",
+            "certificate_days_remaining": -10,
+        },
+    }
+
+    async def _run():
+        with (
+            patch(
+                "app.services.network_safety.assert_public_dns_resolution_async",
+                new=AsyncMock(return_value=["93.184.216.34"]),
+            ),
+            patch(
+                "app.services.posture.inspect_https_endpoint",
+                new=AsyncMock(return_value=fake_web),
+            ),
+            patch("app.services.posture.inspect_dns_posture", return_value=(fake_dns, [])),
+        ):
+            return await assess_domain(
+                "expired.example.com",
+                allowed_domains=["example.com"],
+                timeout=3.0,
+            )
+
+    result = asyncio.run(_run())
+    expired = [f for f in result["findings"] if f["code"] == "TLS_CERT_EXPIRED"]
+    assert len(expired) == 1
+    assert expired[0]["severity"] == "critical"
+    assert result["evidence"]["web"]["observed_headers"] == {"x-content-type-options": "nosniff"}
+    assert result["evidence"]["web"]["cookie_count"] == 0
+
+
+def test_https_probe_sanitizes_headers_and_separates_set_cookies():
+    from app.services.https_probe import _parse_response_headers, _sanitize_observed_headers
+
+    raw = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Strict-Transport-Security: max-age=31536000\r\n"
+        b"X-Content-Type-Options: nosniff\r\n"
+        b"Authorization: Bearer should-never-be-kept\r\n"
+        b"X-Internal-Secret: confidential\r\n"
+        b"Set-Cookie: sid=opaque1; Path=/; HttpOnly\r\n"
+        b"Set-Cookie: pref=dark; Secure; SameSite=Lax\r\n"
+        b"\r\n"
+    )
+    status_code, http_version, headers, set_cookies = _parse_response_headers(raw)
+    assert status_code == 200
+    assert http_version == "HTTP/1.1"
+    assert len(set_cookies) == 2
+    assert "set-cookie" not in headers
+    observed = _sanitize_observed_headers(headers)
+    assert observed == {
+        "strict-transport-security": "max-age=31536000",
+        "x-content-type-options": "nosniff",
+    }
+    assert "authorization" not in observed
+    assert "x-internal-secret" not in observed
