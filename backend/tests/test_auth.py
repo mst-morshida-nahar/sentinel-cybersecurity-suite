@@ -37,6 +37,7 @@ class ApiKeyAuthTests(unittest.TestCase):
         self.db = MagicMock()
         self.db.scalar.return_value = None
         self.db.info = {}
+        self.db.identity_map = {}
 
     def test_valid_legacy_admin_key_is_accepted(self):
         with patch("app.auth.get_settings", return_value=self.settings(["A" * 40])):
@@ -45,7 +46,6 @@ class ApiKeyAuthTests(unittest.TestCase):
         self.assertEqual(principal.credential_source, "environment")
         self.assertEqual(principal.tenant_id, LEGACY_TENANT_ID)
         self.assertEqual(self.db.info["tenant_id"], LEGACY_TENANT_ID)
-
 
     def test_managed_credential_binds_its_stored_tenant(self):
         tenant_id = "00000000-0000-4000-8000-000000000102"
