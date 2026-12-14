@@ -67,25 +67,33 @@ def upgrade() -> None:
 
         op.execute(sa.text(f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY"))
         op.execute(sa.text(f"ALTER TABLE {relation} FORCE ROW LEVEL SECURITY"))
+        tenant_predicate = """tenant_id = NULLIF(
+            current_setting('app.current_tenant', true),
+            ''
+        )"""
         op.execute(
             sa.text(
                 f"""
-                CREATE POLICY sentinel_tenant_isolation
+                CREATE POLICY sentinel_tenant_access
                     ON {relation}
+                    AS PERMISSIVE
                     FOR ALL
                     TO PUBLIC
-                    USING (
-                        tenant_id = NULLIF(
-                            current_setting('app.current_tenant', true),
-                            ''
-                        )
-                    )
-                    WITH CHECK (
-                        tenant_id = NULLIF(
-                            current_setting('app.current_tenant', true),
-                            ''
-                        )
-                    )
+                    USING ({tenant_predicate})
+                    WITH CHECK ({tenant_predicate})
+                """
+            )
+        )
+        op.execute(
+            sa.text(
+                f"""
+                CREATE POLICY sentinel_tenant_guard
+                    ON {relation}
+                    AS RESTRICTIVE
+                    FOR ALL
+                    TO PUBLIC
+                    USING ({tenant_predicate})
+                    WITH CHECK ({tenant_predicate})
                 """
             )
         )
