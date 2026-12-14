@@ -45,6 +45,10 @@ Apply the Supabase SQL only as the schema/table owner after revisions 0005 and 0
 
 GitHub CI runs a PostgreSQL integration check that verifies all eight tenant-owned data tables have ENABLE and FORCE RLS, checks for the paired permissive and restrictive policies, and uses a disposable NOSUPERUSER/NOBYPASSRLS role to prove cross-tenant reads, writes and missing-context access are denied.
 
+## Database credential trust boundary
+
+app.current_tenant is a transaction-local custom PostgreSQL setting written by the trusted API/worker backend. It is not a cryptographic tenant assertion; a process holding the sentinel_app credential can set it to another tenant. The RLS policies protect against application query/filter mistakes and missing context, not compromise of the runtime database credential. Keep sentinel_database_url only in server-side secret custody and never grant it to browser code, tenant operators or third-party integrations.
+
 ## Verification
 
 Run these owner-level queries after bootstrap. Do not select the decrypted Vault view:
