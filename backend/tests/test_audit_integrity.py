@@ -35,7 +35,6 @@ class AuditIntegrityTests(unittest.TestCase):
             self.assertEqual(result["verification_status"], "verified")
             self.assertEqual(result["sealed_events"], 2)
 
-
     def test_audit_events_inherit_authenticated_session_tenant(self):
         tenant_a = "00000000-0000-4000-8000-000000000101"
         tenant_b = "00000000-0000-4000-8000-000000000102"
