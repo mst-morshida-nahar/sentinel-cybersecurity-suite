@@ -562,6 +562,56 @@ def test_role_scoped_environment_credentials_enforce_route_permissions(client, m
     assert denied_admin.status_code == 403
 
 
+def test_managed_admin_creates_credentials_inside_its_tenant(client):
+    tenant_id = "00000000-0000-4000-8000-000000000301"
+    admin_secret = "tenant-b-admin-credential-0123456789abcdef0123456789abcdef"
+    now = datetime.now(UTC)
+
+    with SessionLocal() as db:
+        db.add(
+            Tenant(
+                id=tenant_id,
+                slug="credential-tenant-b",
+                name="Credential Tenant B",
+                workspace_type="company",
+                status="active",
+            )
+        )
+        db.add(
+            ApiCredential(
+                id="tenant-b-admin",
+                tenant_id=tenant_id,
+                label="Tenant B administrator",
+                role="admin",
+                key_hash=hashlib.sha256(admin_secret.encode("utf-8")).hexdigest(),
+                key_prefix=admin_secret[:12],
+                created_by="test-bootstrap",
+                created_at=now,
+            )
+        )
+        db.commit()
+
+    tenant_headers = {"X-API-Key": admin_secret}
+    created = client.post(
+        "/api/v1/credentials",
+        headers=tenant_headers,
+        json={"label": "Tenant B analyst", "role": "analyst"},
+    )
+    assert created.status_code == 201
+    credential_id = created.json()["credential"]["id"]
+
+    with SessionLocal() as db:
+        stored = db.get(ApiCredential, credential_id)
+        assert stored is not None
+        assert stored.tenant_id == tenant_id
+
+    listed = client.get("/api/v1/credentials", headers=tenant_headers)
+    assert listed.status_code == 200
+    ids = {item["id"] for item in listed.json()}
+    assert credential_id in ids
+    assert "tenant-b-admin" in ids
+    assert all(item.get("tenant_id", tenant_id) == tenant_id for item in listed.json())
+
 def test_managed_api_credential_is_hash_only_one_time_and_revocable(client):
     created = client.post(
         "/api/v1/credentials",
