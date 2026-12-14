@@ -6,12 +6,15 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import Assessment, AssessmentJob, Asset, AuditEvent
+from app.models import Assessment, AssessmentJob, Asset, AuditEvent, Tenant
 from app.services.jobs import claim_next_job, enqueue_assessment_job
 
 
-def make_asset(db, hostname="worker.example.com", status="active", expires_in_days=30):
+def make_asset(
+    db, hostname="worker.example.com", status="active", expires_in_days=30, tenant_id=None
+):
     asset = Asset(
+        tenant_id=tenant_id,
         hostname=hostname,
         name="Worker test asset",
         owner="Platform Security",
@@ -42,6 +45,80 @@ def result_for(hostname):
 
 def worker_module():
     return importlib.import_module("app.worker")
+
+
+
+TENANT_A = "00000000-0000-4000-8000-000000000201"
+TENANT_B = "00000000-0000-4000-8000-000000000202"
+
+
+def test_worker_claims_only_jobs_from_the_selected_tenant(tmp_path, monkeypatch):
+    worker = worker_module()
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'worker-tenant-claims.sqlite'}")
+    Base.metadata.create_all(isolated_engine)
+    Session = sessionmaker(bind=isolated_engine, expire_on_commit=False)
+    monkeypatch.setattr(worker, "SessionLocal", Session)
+
+    with Session() as db:
+        db.add_all(
+            [
+                Tenant(id=TENANT_A, slug="worker-tenant-a", name="Worker Tenant A", workspace_type="personal"),
+                Tenant(id=TENANT_B, slug="worker-tenant-b", name="Worker Tenant B", workspace_type="company"),
+            ]
+        )
+        db.commit()
+        asset_a = make_asset(db, "a.worker.example.com", tenant_id=TENANT_A)
+        asset_b = make_asset(db, "b.worker.example.com", tenant_id=TENANT_B)
+        job_a = enqueue_assessment_job(db, asset_a)
+        job_b = enqueue_assessment_job(db, asset_b)
+        assert job_a.tenant_id == TENANT_A
+        assert job_b.tenant_id == TENANT_B
+        job_a_id = job_a.id
+        job_b_id = job_b.id
+
+    assert worker._claim_job("worker-a", TENANT_A) == job_a_id
+
+    with Session() as db:
+        db.info["tenant_id"] = TENANT_B
+        other_job = db.get(AssessmentJob, job_b_id)
+        assert other_job is not None
+        assert other_job.status == "queued"
+
+    assert worker._claim_job("worker-b", TENANT_B) == job_b_id
+    isolated_engine.dispose()
+
+
+def test_worker_lists_only_active_tenants_in_stable_order(tmp_path, monkeypatch):
+    worker = worker_module()
+    isolated_engine = create_engine(f"sqlite:///{tmp_path / 'worker-active-tenants.sqlite'}")
+    Base.metadata.create_all(isolated_engine)
+    Session = sessionmaker(bind=isolated_engine, expire_on_commit=False)
+    monkeypatch.setattr(worker, "SessionLocal", Session)
+
+    with Session() as db:
+        db.add_all(
+            [
+                Tenant(id=TENANT_B, slug="active-b", name="Active B", workspace_type="company", status="active"),
+                Tenant(id=TENANT_A, slug="active-a", name="Active A", workspace_type="personal", status="active"),
+                Tenant(id="00000000-0000-4000-8000-000000000203", slug="suspended", name="Suspended", workspace_type="company", status="suspended"),
+            ]
+        )
+        db.commit()
+
+    assert worker._active_tenant_ids() == [TENANT_A, TENANT_B]
+    isolated_engine.dispose()
+
+
+def test_worker_tenant_rotation_is_deterministic():
+    worker = worker_module()
+    tenant_ids = [TENANT_A, TENANT_B, "00000000-0000-4000-8000-000000000203"]
+
+    assert worker._rotated_tenant_ids(tenant_ids, minute_bucket=0) == tenant_ids
+    assert worker._rotated_tenant_ids(tenant_ids, minute_bucket=1) == [
+        TENANT_B,
+        "00000000-0000-4000-8000-000000000203",
+        TENANT_A,
+    ]
 
 
 def test_worker_refuses_paused_asset_and_expired_authorization(tmp_path):
