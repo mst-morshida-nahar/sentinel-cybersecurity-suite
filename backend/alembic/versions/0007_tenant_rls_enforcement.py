@@ -47,23 +47,23 @@ def upgrade() -> None:
         quoted_table = _quote(table)
         relation = f"{quoted_schema}.{quoted_table}"
 
-        policies = bind.execute(
-            sa.text(
-                """
-                SELECT policyname
-                  FROM pg_policies
-                 WHERE schemaname = :schema
-                   AND tablename = :table
-                """
-            ),
-            {"schema": schema, "table": table},
-        ).scalars().all()
-        for policy_name in policies:
-            op.execute(
+        policies = (
+            bind.execute(
                 sa.text(
-                    f"DROP POLICY {_quote(policy_name)} ON {relation}"
-                )
+                    """
+                    SELECT policyname
+                      FROM pg_policies
+                     WHERE schemaname = :schema
+                       AND tablename = :table
+                    """
+                ),
+                {"schema": schema, "table": table},
             )
+            .scalars()
+            .all()
+        )
+        for policy_name in policies:
+            op.execute(sa.text(f"DROP POLICY {_quote(policy_name)} ON {relation}"))
 
         op.execute(sa.text(f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY"))
         op.execute(sa.text(f"ALTER TABLE {relation} FORCE ROW LEVEL SECURITY"))
@@ -102,17 +102,21 @@ def upgrade() -> None:
     # private backend-only table outside RLS, and remove any legacy broad policy.
     if sa.inspect(bind).has_table("api_credentials", schema=schema):
         relation = f"{quoted_schema}.{_quote('api_credentials')}"
-        policies = bind.execute(
-            sa.text(
-                """
-                SELECT policyname
-                  FROM pg_policies
-                 WHERE schemaname = :schema
-                   AND tablename = 'api_credentials'
-                """
-            ),
-            {"schema": schema},
-        ).scalars().all()
+        policies = (
+            bind.execute(
+                sa.text(
+                    """
+                    SELECT policyname
+                      FROM pg_policies
+                     WHERE schemaname = :schema
+                       AND tablename = 'api_credentials'
+                    """
+                ),
+                {"schema": schema},
+            )
+            .scalars()
+            .all()
+        )
         for policy_name in policies:
             op.execute(sa.text(f"DROP POLICY {_quote(policy_name)} ON {relation}"))
         op.execute(sa.text(f"ALTER TABLE {relation} NO FORCE ROW LEVEL SECURITY"))
