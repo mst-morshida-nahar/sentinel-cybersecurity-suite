@@ -21,7 +21,7 @@ from starlette.background import BackgroundTask
 from app.auth import ROLE_PERMISSIONS, ApiPrincipal, require_api_key
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db, set_tenant_context
-from app.models import ApiCredential, Assessment, Asset, AuditEvent, RemediationTask
+from app.models import ApiCredential, Assessment, Asset, AuditEvent, LEGACY_TENANT_ID, RemediationTask
 from app.plans import get_public_plan_catalog
 from app.routes.jobs import router as assessment_jobs_router
 from app.schemas import (
@@ -277,8 +277,10 @@ async def security_response_headers(request, call_next):
         try:
             with SessionLocal() as db:
                 principal = getattr(request.state, "api_principal", None)
-                if principal is not None:
-                    set_tenant_context(db, principal.tenant_id)
+                evidence_tenant_id = (
+                    principal.tenant_id if principal is not None else LEGACY_TENANT_ID
+                )
+                set_tenant_context(db, evidence_tenant_id)
                 alerts = persist_security_evidence(
                     db,
                     signal=signal,
