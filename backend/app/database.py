@@ -79,11 +79,7 @@ def _apply_tenant_query_criteria(execute_state) -> None:
     tenant_id = execute_state.session.info.get("tenant_id")
     if not tenant_id:
         return
-    if not (
-        execute_state.is_select
-        or execute_state.is_update
-        or execute_state.is_delete
-    ):
+    if not (execute_state.is_select or execute_state.is_update or execute_state.is_delete):
         return
 
     statement = execute_state.statement
