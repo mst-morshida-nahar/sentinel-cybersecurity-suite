@@ -1,6 +1,6 @@
 # API Access Control and Service Credentials
 
-All `/api/v1/*` operations require `X-API-Key`. Authentication identifies a service credential; route-level authorization then checks its role and the exact HTTP method and FastAPI route template. Any protected route missing from the permission map is administrator-only.
+All `/api/v1/*` operations require `X-API-Key`. Authentication identifies a service credential and its immutable tenant ID; route-level authorization then checks its role and the exact HTTP method and FastAPI route template. The tenant ID comes from verified credential storage, never from a request header, path, query parameter or JSON body. Any protected route missing from the permission map is administrator-only.
 
 ## Roles
 
@@ -16,7 +16,7 @@ Permissions are enforced in the shared API-key dependency, so the same policy co
 
 ## Bootstrap and environment credentials
 
-Legacy `SENTINEL_API_KEY` and comma-separated `SENTINEL_API_KEYS` remain backward compatible and are treated as administrator credentials. During zero-downtime rotation, configure both keys, move clients, then remove the previous key and restart the service.
+Legacy SENTINEL_API_KEY and comma-separated SENTINEL_API_KEYS remain backward compatible and are treated as administrator credentials for the reserved LEGACY_TENANT_ID workspace (00000000-0000-4000-8000-000000000001). Environment-managed role credentials are also mapped to that legacy tenant. They cannot select another workspace. During zero-downtime rotation, configure both keys, move clients, then remove the previous key and restart the service.
 
 Optional role-scoped static service credentials are configured with `SENTINEL_API_CREDENTIALS_JSON`:
 
@@ -57,7 +57,7 @@ Content-Type: application/json
 
 `expires_at` is optional. When omitted, the API sets a 90-day expiry. When present, it must include a timezone, be in the future and be no more than 365 days ahead. Active managed credentials are capped at 250.
 
-The creation response includes the raw secret exactly once and sends `Cache-Control: no-store` and `Pragma: no-cache`. Copy it into the intended secret manager immediately. The database stores only its SHA-256 digest and a short display prefix. The digest and raw secret are never included in API list responses or credential audit details.
+The creation response includes the raw secret exactly once and sends `Cache-Control: no-store` and `Pragma: no-cache`. Copy it into the intended secret manager immediately. The database stores only its SHA-256 digest and a short display prefix, plus its tenant_id. The digest and raw secret are never included in API list responses or credential audit details. A successful managed-key lookup resolves that stored tenant and binds the request's SQLAlchemy session to it.
 
 ### List
 
@@ -88,8 +88,17 @@ X-API-Key: <service-key>
 
 Returns credential ID, role, credential source and granted permission names. It never reveals the raw key or digest.
 
+## Tenant isolation enforcement
+
+Every verified API principal carries a tenant_id. The request database session is bound to that tenant exactly once; an attempt to switch tenant inside the same session fails. SQLAlchemy query criteria scope tenant-owned ORM reads and writes, and flush-time guards reject rows whose tenant_id differs from the session. Objects loaded before authentication cannot be retained across the tenant-binding boundary.
+
+For PostgreSQL, an after_begin session hook sets app.current_tenant using transaction-local set_config(..., true). This is reapplied for every new transaction, including after commit/rollback, so a pooled connection cannot retain a prior request's tenant context. The database policy independently compares each operational row's tenant_id to that transaction setting.
+
+Alembic revision 0007_tenant_rls_enforcement and the matching Supabase SQL migration enforce and FORCE RLS on assets, assessments, assessment_jobs, remediation_tasks and audit_events. The migration removes every older policy on those tables before creating one restrictive tenant policy; absent tenant context denies reads and writes. The Supabase bootstrap baseline no longer creates USING (true) policies. These migration files are repository changes and require a separate, reviewed database-owner application; this GitHub-only change does not alter a live database.
+
+The api_credentials table intentionally remains outside RLS because credential hash lookup occurs before the tenant can be known. It remains private to the backend database role and is scoped by SQLAlchemy after authentication. Never expose the private sentinel schema through the Supabase Data API or grant browser clients direct database credentials.
 ## Limitations and production requirements
 
-This release provides service-to-service RBAC, not human identity. It does not provide OIDC/SAML federation, MFA, browser login sessions, per-user audit attribution, tenant isolation, per-credential quotas or external key custody. Environment credentials remain plaintext in deployment configuration and need secret-manager protection. Database-managed credential hashes are SHA-256 digests of high-entropy random secrets; the system does not claim password-style slow hashing is necessary for these random API tokens.
+This release provides service-to-service RBAC and tenant isolation, not human identity. It does not provide OIDC/SAML federation, MFA, browser login sessions, per-human audit attribution, per-credential custom quotas or external key custody. Environment credentials remain plaintext in deployment configuration and need secret-manager protection. Database-managed credential hashes are SHA-256 digests of high-entropy random secrets; the system does not claim password-style slow hashing is necessary for these random API tokens.
 
 Keep a separately controlled bootstrap admin key available for managed-key recovery. Review route-to-permission mappings whenever a protected endpoint is added. Unknown routes intentionally fail closed to administrator access.
