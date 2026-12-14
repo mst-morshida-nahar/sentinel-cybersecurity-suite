@@ -184,7 +184,7 @@ def _record_job_event(db: Session, event_type: str, job: AssessmentJob, result: 
 def _claim_job(worker_id: str, tenant_id: str = LEGACY_TENANT_ID) -> str | None:
     with SessionLocal() as db:
         set_tenant_context(db, tenant_id)
-        item = claim_next_job(db, worker_id, lease_seconds=LEASE_SECONDS)
+        item = claim_next_job(db, worker_id, lease_seconds=LEASE_SECONDS, tenant_id=tenant_id)
         if item is None:
             db.commit()
             return None
