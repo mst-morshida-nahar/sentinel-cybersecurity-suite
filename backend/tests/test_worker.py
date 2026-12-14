@@ -47,7 +47,6 @@ def worker_module():
     return importlib.import_module("app.worker")
 
 
-
 TENANT_A = "00000000-0000-4000-8000-000000000201"
 TENANT_B = "00000000-0000-4000-8000-000000000202"
 
@@ -62,8 +61,18 @@ def test_worker_claims_only_jobs_from_the_selected_tenant(tmp_path, monkeypatch)
     with Session() as db:
         db.add_all(
             [
-                Tenant(id=TENANT_A, slug="worker-tenant-a", name="Worker Tenant A", workspace_type="personal"),
-                Tenant(id=TENANT_B, slug="worker-tenant-b", name="Worker Tenant B", workspace_type="company"),
+                Tenant(
+                    id=TENANT_A,
+                    slug="worker-tenant-a",
+                    name="Worker Tenant A",
+                    workspace_type="personal",
+                ),
+                Tenant(
+                    id=TENANT_B,
+                    slug="worker-tenant-b",
+                    name="Worker Tenant B",
+                    workspace_type="company",
+                ),
             ]
         )
         db.commit()
@@ -100,9 +109,27 @@ def test_worker_lists_only_active_tenants_in_stable_order(tmp_path, monkeypatch)
     with Session() as db:
         db.add_all(
             [
-                Tenant(id=TENANT_B, slug="active-b", name="Active B", workspace_type="company", status="active"),
-                Tenant(id=TENANT_A, slug="active-a", name="Active A", workspace_type="personal", status="active"),
-                Tenant(id="00000000-0000-4000-8000-000000000203", slug="suspended", name="Suspended", workspace_type="company", status="suspended"),
+                Tenant(
+                    id=TENANT_B,
+                    slug="active-b",
+                    name="Active B",
+                    workspace_type="company",
+                    status="active",
+                ),
+                Tenant(
+                    id=TENANT_A,
+                    slug="active-a",
+                    name="Active A",
+                    workspace_type="personal",
+                    status="active",
+                ),
+                Tenant(
+                    id="00000000-0000-4000-8000-000000000203",
+                    slug="suspended",
+                    name="Suspended",
+                    workspace_type="company",
+                    status="suspended",
+                ),
             ]
         )
         db.commit()
