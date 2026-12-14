@@ -165,9 +165,7 @@ def main() -> None:
 
             # PostgreSQL resets transaction-local settings at commit. The
             # Session after_begin hook must restore it on the next transaction.
-            current_tenant = db.scalar(
-                text("SELECT current_setting('app.current_tenant', true)")
-            )
+            current_tenant = db.scalar(text("SELECT current_setting('app.current_tenant', true)"))
             _check(
                 current_tenant == tenant_a,
                 "Tenant context was not restored after a transaction boundary.",
@@ -193,8 +191,7 @@ def main() -> None:
             connection.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{PROBE_ROLE}"'))
             connection.execute(
                 text(
-                    f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{schema}"."assets" '
-                    f'TO "{PROBE_ROLE}"'
+                    f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{schema}"."assets" TO "{PROBE_ROLE}"'
                 )
             )
 
@@ -255,9 +252,7 @@ def main() -> None:
                     savepoint.rollback()
                     raise AssertionError("Tenant A inserted a row for Tenant B.")
 
-                connection.execute(
-                    text("SELECT set_config('app.current_tenant', '', true)")
-                )
+                connection.execute(text("SELECT set_config('app.current_tenant', '', true)"))
                 no_context = connection.execute(
                     text("SELECT count(*) FROM assets WHERE id IN (:a, :b)"),
                     {"a": asset_a, "b": asset_b},
@@ -268,10 +263,14 @@ def main() -> None:
                     text("SELECT set_config('app.current_tenant', :tenant, true)"),
                     {"tenant": tenant_b},
                 )
-                visible_b = connection.execute(
-                    text("SELECT id FROM assets WHERE id IN (:a, :b)"),
-                    {"a": asset_a, "b": asset_b},
-                ).scalars().all()
+                visible_b = (
+                    connection.execute(
+                        text("SELECT id FROM assets WHERE id IN (:a, :b)"),
+                        {"a": asset_a, "b": asset_b},
+                    )
+                    .scalars()
+                    .all()
+                )
                 _check(visible_b == [asset_b], "Tenant B cannot see only its own asset.")
             finally:
                 transaction.rollback()
