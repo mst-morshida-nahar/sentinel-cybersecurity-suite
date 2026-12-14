@@ -296,8 +296,9 @@ ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA sentinel
 
 GRANT CONNECT ON DATABASE postgres TO sentinel_app;
 
--- RLS stays enabled on the private tables. Only the isolated runtime login
--- receives an application policy; anon/authenticated receive none.
+-- Enable RLS on tenant-owned operational tables with no permissive bootstrap
+-- policy. This fails closed until Alembic revision 0007 installs tenant-scoped
+-- policies after tenant_id has been added and legacy data has been backfilled.
 DO $rls$
 DECLARE
     app_table text;
@@ -306,27 +307,21 @@ DECLARE
         'assessments',
         'remediation_tasks',
         'audit_events',
-        'assessment_jobs',
-        'api_credentials'
+        'assessment_jobs'
     ];
 BEGIN
     FOREACH app_table IN ARRAY app_tables LOOP
         EXECUTE format('ALTER TABLE sentinel.%I ENABLE ROW LEVEL SECURITY', app_table);
-        IF NOT EXISTS (
-            SELECT 1
-              FROM pg_policies
-             WHERE schemaname = 'sentinel'
-               AND tablename = app_table
-               AND policyname = 'sentinel_app_access'
-        ) THEN
-            EXECUTE format(
-                'CREATE POLICY sentinel_app_access ON sentinel.%I TO sentinel_app USING (true) WITH CHECK (true)',
-                app_table
-            );
-        END IF;
+        EXECUTE format('ALTER TABLE sentinel.%I NO FORCE ROW LEVEL SECURITY', app_table);
     END LOOP;
 
+    -- Credential hash lookup is required before the API can resolve a tenant.
+    -- Keep this private backend-only table outside RLS; schema/table grants still
+    -- deny access to anon and authenticated roles.
+    ALTER TABLE sentinel.api_credentials DISABLE ROW LEVEL SECURITY;
     ALTER TABLE sentinel.alembic_version ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE sentinel.alembic_version NO FORCE ROW LEVEL SECURITY;
+
     IF NOT EXISTS (
         SELECT 1
           FROM pg_policies
