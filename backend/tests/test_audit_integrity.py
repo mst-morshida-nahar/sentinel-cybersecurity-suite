@@ -35,6 +35,33 @@ class AuditIntegrityTests(unittest.TestCase):
             self.assertEqual(result["verification_status"], "verified")
             self.assertEqual(result["sealed_events"], 2)
 
+
+    def test_audit_events_inherit_authenticated_session_tenant(self):
+        tenant_a = "00000000-0000-4000-8000-000000000101"
+        tenant_b = "00000000-0000-4000-8000-000000000102"
+        with Session(self.engine) as db:
+            db.info["tenant_id"] = tenant_a
+            db.add(record_audit_event(db, event_type="tenant-a.event", subject="tenant-a"))
+            db.commit()
+
+            db.add(
+                record_audit_event(
+                    db,
+                    event_type="tenant-b.event",
+                    subject="tenant-b",
+                    tenant_id=tenant_b,
+                )
+            )
+            db.commit()
+
+            inherited = db.query(AuditEvent).filter(AuditEvent.tenant_id == tenant_a).one()
+            self.assertEqual(inherited.event_type, "tenant-a.event")
+            self.assertEqual(inherited.tenant_id, tenant_a)
+
+            result = verify_audit_chain(db)
+            self.assertEqual(result["total_events"], 1)
+            self.assertTrue(result["integrity_valid"])
+
     def test_tampered_event_payload_is_detected(self):
         with Session(self.engine) as db:
             event = record_audit_event(db, event_type="test.created", subject="unit-test")
