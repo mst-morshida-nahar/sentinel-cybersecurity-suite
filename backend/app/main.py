@@ -421,6 +421,7 @@ def create_api_credential(
 
     secret = secrets.token_urlsafe(48)
     item = ApiCredential(
+        tenant_id=principal.tenant_id,
         label=payload.label,
         role=payload.role,
         key_hash=hashlib.sha256(secret.encode("utf-8")).hexdigest(),
