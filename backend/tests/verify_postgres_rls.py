@@ -60,7 +60,7 @@ def main() -> None:
                 policies = connection.execute(
                     text(
                         """
-                        SELECT policyname, qual, with_check
+                        SELECT policyname, permissive, qual, with_check
                           FROM pg_policies
                          WHERE schemaname = :schema
                            AND tablename = :table
@@ -69,12 +69,18 @@ def main() -> None:
                     {"schema": schema, "table": table},
                 ).all()
                 _check(
-                    len(policies) == 1 and policies[0][0] == "sentinel_tenant_isolation",
-                    f"{table} has unexpected or permissive RLS policies: {policies!r}",
+                    len(policies) == 2
+                    and {policy[0] for policy in policies}
+                    == {"sentinel_tenant_access", "sentinel_tenant_guard"}
+                    and {policy[1] for policy in policies} == {"PERMISSIVE", "RESTRICTIVE"},
+                    f"{table} has missing tenant access/guard policies: {policies!r}",
                 )
                 _check(
-                    "app.current_tenant" in (policies[0][1] or "")
-                    and "app.current_tenant" in (policies[0][2] or ""),
+                    all(
+                        "app.current_tenant" in (policy[2] or "")
+                        and "app.current_tenant" in (policy[3] or "")
+                        for policy in policies
+                    ),
                     f"{table} policy is missing tenant context checks.",
                 )
 
