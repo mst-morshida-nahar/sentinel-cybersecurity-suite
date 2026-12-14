@@ -45,7 +45,7 @@ The current release is an <strong>engineering baseline</strong>, not a certified
 | Hash-linked security event journal and authenticated event API | Implemented |
 | Optional HMAC-signed HTTPS security alert webhook | Implemented |
 | Trusted-proxy-only source IP attribution | Implemented |
-| Service-credential tenant isolation, ORM scoping and forced PostgreSQL RLS | Implemented in repository; owner migration pending |
+| Service-credential tenant isolation, ORM scoping and forced PostgreSQL RLS across operational and workspace registry data | Implemented in repository; owner migration pending |
 | Independent network egress gateway and immutable evidence storage | Roadmap |
 
 </div>
