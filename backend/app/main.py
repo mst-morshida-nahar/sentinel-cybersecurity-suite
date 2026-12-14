@@ -21,7 +21,7 @@ from starlette.background import BackgroundTask
 from app.auth import ROLE_PERMISSIONS, ApiPrincipal, require_api_key
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db, set_tenant_context
-from app.models import ApiCredential, Assessment, Asset, AuditEvent, LEGACY_TENANT_ID, RemediationTask
+from app.models import ApiCredential, Assessment, Asset, AuditEvent, LEGACY_TENANT_ID, RemediationTask, Tenant
 from app.plans import get_public_plan_catalog
 from app.routes.jobs import router as assessment_jobs_router
 from app.schemas import (
@@ -65,6 +65,29 @@ async def lifespan(application: FastAPI):
     # Uvicorn; schema changes must never be hidden behind create_all.
     if settings.environment != "production":
         Base.metadata.create_all(bind=engine)
+        # Local/test databases need the same fixed legacy workspace that
+        # Alembic revision 0005 provisions in production. Never infer this ID
+        # from a request or bootstrap arbitrary customer tenants at startup.
+        with SessionLocal() as bootstrap_db:
+            legacy_tenant = bootstrap_db.get(Tenant, LEGACY_TENANT_ID)
+            if legacy_tenant is None:
+                bootstrap_db.add(
+                    Tenant(
+                        id=LEGACY_TENANT_ID,
+                        slug="legacy-installation",
+                        name="Legacy Installation",
+                        workspace_type="legacy",
+                        status="active",
+                    )
+                )
+                bootstrap_db.commit()
+            elif (
+                legacy_tenant.slug != "legacy-installation"
+                or legacy_tenant.workspace_type != "legacy"
+            ):
+                raise RuntimeError(
+                    "The reserved legacy tenant ID is already assigned to another workspace."
+                )
 
     redis_client: Redis | None = None
     application.state.redis = None
