@@ -45,7 +45,7 @@ The current release is an <strong>engineering baseline</strong>, not a certified
 | Hash-linked security event journal and authenticated event API | Implemented |
 | Optional HMAC-signed HTTPS security alert webhook | Implemented |
 | Trusted-proxy-only source IP attribution | Implemented |
-| OIDC/SSO, MFA, human user sessions and multi-tenant isolation | Roadmap |
+| Service-credential tenant isolation, ORM scoping and forced PostgreSQL RLS | Implemented in repository; owner migration pending |
 | Independent network egress gateway and immutable evidence storage | Roadmap |
 
 </div>
@@ -299,7 +299,7 @@ The CI workflow runs Python dependency auditing with pip-audit, npm dependency a
 | Capability | Status | Why it matters |
 |:---|:---:|:---|
 | OIDC/SSO, MFA and per-human user sessions | Roadmap | Current identities are service credentials, not human user accounts |
-| Multi-tenant isolation and row-level policy | Roadmap | Current data model is single-workspace |
+| Service-credential tenant isolation and forced row-level policy | Implemented in repository; owner migration pending | Credential-based workspaces are isolated; human OIDC/MFA remains roadmap |
 | Per-IP and per-credential distributed rate limits | Implemented | Shared Redis sliding windows; per-credential custom quotas remain separate work |
 | Per-job disposable sandboxes and stronger worker isolation | Roadmap | Current worker replicas are resource-bounded containers but share the host kernel |
 | Network egress gateway / firewall enforcement | Deployment requirement | App-level IP pinning is not a network boundary |
