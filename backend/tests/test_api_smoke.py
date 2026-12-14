@@ -616,6 +616,59 @@ def test_managed_admin_creates_credentials_inside_its_tenant(client):
         }
     assert stored_tenants == {tenant_id}
 
+def test_tenant_api_cannot_read_or_mutate_another_workspace_assets(client):
+    legacy_asset = client.post(
+        "/api/v1/assets",
+        headers=API_HEADERS,
+        json=_asset_payload("legacy-isolation-check.example.com"),
+    )
+    assert legacy_asset.status_code == 201
+    legacy_asset_id = legacy_asset.json()["id"]
+
+    tenant_id = str(uuid4())
+    tenant_secret = "tenant-isolation-admin-credential-0123456789abcdef"
+    now = datetime.now(UTC)
+    with SessionLocal() as db:
+        db.add(
+            Tenant(
+                id=tenant_id,
+                slug=f"isolation-{tenant_id[:8]}",
+                name="Isolated Workspace",
+                workspace_type="company",
+                status="active",
+            )
+        )
+        db.add(
+            ApiCredential(
+                id=str(uuid4()),
+                tenant_id=tenant_id,
+                label="Isolated workspace administrator",
+                role="admin",
+                key_hash=hashlib.sha256(tenant_secret.encode("utf-8")).hexdigest(),
+                key_prefix=tenant_secret[:12],
+                created_by="test-bootstrap",
+                created_at=now,
+            )
+        )
+        db.commit()
+
+    tenant_headers = {"X-API-Key": tenant_secret}
+    assets = client.get("/api/v1/assets", headers=tenant_headers)
+    assert assets.status_code == 200
+    assert assets.json() == []
+
+    update = client.patch(
+        f"/api/v1/assets/{legacy_asset_id}",
+        headers=tenant_headers,
+        json={"name": "cross-tenant-tamper"},
+    )
+    assert update.status_code == 404
+    assert update.json()["detail"] == "Asset not found."
+
+    jobs = client.get("/api/v1/assessment-jobs", headers=tenant_headers)
+    assert jobs.status_code == 200
+    assert jobs.json() == []
+
 def test_managed_api_credential_is_hash_only_one_time_and_revocable(client):
     created = client.post(
         "/api/v1/credentials",
