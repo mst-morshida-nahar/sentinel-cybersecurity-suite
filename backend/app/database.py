@@ -77,7 +77,7 @@ def set_tenant_context(session: Session, tenant_id: str) -> None:
 @event.listens_for(Session, "do_orm_execute")
 def _apply_tenant_query_criteria(execute_state) -> None:
     tenant_id = execute_state.session.info.get("tenant_id")
-    if not tenant_id:
+    if not tenant_id or not execute_state.is_orm_statement:
         return
     if not (execute_state.is_select or execute_state.is_update or execute_state.is_delete):
         return
