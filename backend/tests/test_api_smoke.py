@@ -19,7 +19,7 @@ from app.auth import PUBLIC_API_ROUTES, ROUTE_PERMISSIONS, require_api_key
 from app import main as main_module
 from app.database import SessionLocal
 from app.main import _persist_assessment, app, settings
-from app.models import ApiCredential, Assessment, AssessmentJob, LEGACY_TENANT_ID, RemediationTask
+from app.models import ApiCredential, Assessment, AssessmentJob, LEGACY_TENANT_ID, RemediationTask, Tenant
 
 API_HEADERS = {"X-API-Key": "S" * 40}
 
@@ -610,7 +610,11 @@ def test_managed_admin_creates_credentials_inside_its_tenant(client):
     ids = {item["id"] for item in listed.json()}
     assert credential_id in ids
     assert "tenant-b-admin" in ids
-    assert all(item.get("tenant_id", tenant_id) == tenant_id for item in listed.json())
+    with SessionLocal() as db:
+        stored_tenants = {
+            db.get(ApiCredential, item["id"]).tenant_id for item in listed.json()
+        }
+    assert stored_tenants == {tenant_id}
 
 def test_managed_api_credential_is_hash_only_one_time_and_revocable(client):
     created = client.post(
