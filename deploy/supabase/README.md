@@ -39,11 +39,11 @@ The repository adds:
 - Alembic: backend/alembic/versions/0007_tenant_rls_enforcement.py
 - Supabase owner SQL: deploy/supabase/migrations/20261214_tenant_rls_enforcement.sql
 
-The migration removes all prior policies on assets, assessments, assessment_jobs, remediation_tasks and audit_events, enables and forces RLS, and creates one tenant policy that requires the transaction-local app.current_tenant value. Missing context denies reads and writes. api_credentials has RLS disabled intentionally so the backend can resolve a credential before it knows the tenant; the private schema and table grants remain the access boundary for that lookup.
+The migration removes all prior policies on assets, assessments, assessment_jobs, remediation_tasks, audit_events, tenant_memberships, company_profiles and company_domain_challenges, enables and forces RLS, and creates both a permissive tenant-access policy and a restrictive tenant-guard policy that require the transaction-local app.current_tenant value. The restrictive guard blocks future broad permissive policies; missing context denies reads and writes. api_credentials has RLS disabled intentionally so the backend can resolve a credential before it knows the tenant; the private schema and table grants remain the access boundary for that lookup.
 
 Apply the Supabase SQL only as the schema/table owner after revisions 0005 and 0006 have added tenant_id and completed legacy backfill. The restricted sentinel_app login is not a schema migration owner. The migration is not executed by this GitHub-only development phase.
 
-GitHub CI runs a PostgreSQL integration check that verifies all five tables have ENABLE and FORCE RLS, checks there are no additional permissive policies, and uses a disposable NOSUPERUSER/NOBYPASSRLS role to prove cross-tenant reads, writes and missing-context access are denied.
+GitHub CI runs a PostgreSQL integration check that verifies all eight tenant-owned data tables have ENABLE and FORCE RLS, checks for the paired permissive and restrictive policies, and uses a disposable NOSUPERUSER/NOBYPASSRLS role to prove cross-tenant reads, writes and missing-context access are denied.
 
 ## Verification
 
