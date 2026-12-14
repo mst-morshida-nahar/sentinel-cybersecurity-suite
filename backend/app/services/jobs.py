@@ -67,6 +67,7 @@ def claim_next_job(
     worker_id: str,
     now: datetime | None = None,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    tenant_id: str | None = None,
 ) -> AssessmentJob | None:
     worker = worker_id.strip()
     if not worker or len(worker) > 64:
@@ -83,9 +84,13 @@ def claim_next_job(
             AssessmentJob.lease_expires_at <= current,
         ),
     )
+    claim_query = select(AssessmentJob).where(eligible)
+    if tenant_id is not None:
+        if not tenant_id.strip():
+            raise ValueError("Tenant ID must be a non-empty string.")
+        claim_query = claim_query.where(AssessmentJob.tenant_id == tenant_id)
     job = db.scalar(
-        select(AssessmentJob)
-        .where(eligible)
+        claim_query
         .order_by(AssessmentJob.available_at.asc(), AssessmentJob.created_at.asc())
         .with_for_update(skip_locked=True)
         .limit(1)
