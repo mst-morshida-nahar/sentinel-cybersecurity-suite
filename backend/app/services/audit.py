@@ -39,6 +39,15 @@ def _event_payload(event: AuditEvent, previous_hash: str) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _resolve_tenant_id(db: Session, tenant_id: str | None) -> str:
+    resolved = tenant_id if tenant_id is not None else (
+        db.info.get("tenant_id") or LEGACY_TENANT_ID
+    )
+    if not isinstance(resolved, str) or not resolved.strip():
+        raise ValueError("tenant_id is required for audit events.")
+    return resolved.strip()
+
+
 def record_audit_event(
     db: Session,
     *,
@@ -46,15 +55,14 @@ def record_audit_event(
     subject: str = "",
     result: str = "success",
     details: str = "",
-    tenant_id: str = LEGACY_TENANT_ID,
+    tenant_id: str | None = None,
 ) -> AuditEvent:
     """Append a sequence-numbered, hash-linked event.
 
     PostgreSQL serializes writers independently per tenant. A tenant-scoped unique
     sequence constraint provides a second integrity guard at the storage boundary.
     """
-    if not tenant_id:
-        raise ValueError("tenant_id is required for audit events.")
+    tenant_id = _resolve_tenant_id(db, tenant_id)
 
     if db.bind is not None and db.bind.dialect.name == "postgresql":
         lock_key = _POSTGRES_AUDIT_LOCK_NAMESPACE ^ _tenant_lock_key(tenant_id)
@@ -84,9 +92,8 @@ def record_audit_event(
     return event
 
 
-def verify_audit_chain(db: Session, *, tenant_id: str = LEGACY_TENANT_ID) -> dict:
-    if not tenant_id:
-        raise ValueError("tenant_id is required to verify an audit chain.")
+def verify_audit_chain(db: Session, *, tenant_id: str | None = None) -> dict:
+    tenant_id = _resolve_tenant_id(db, tenant_id)
 
     events = db.scalars(
         select(AuditEvent)
