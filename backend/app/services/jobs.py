@@ -90,8 +90,7 @@ def claim_next_job(
             raise ValueError("Tenant ID must be a non-empty string.")
         claim_query = claim_query.where(AssessmentJob.tenant_id == tenant_id)
     job = db.scalar(
-        claim_query
-        .order_by(AssessmentJob.available_at.asc(), AssessmentJob.created_at.asc())
+        claim_query.order_by(AssessmentJob.available_at.asc(), AssessmentJob.created_at.asc())
         .with_for_update(skip_locked=True)
         .limit(1)
     )
