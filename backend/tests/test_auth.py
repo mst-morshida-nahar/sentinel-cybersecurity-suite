@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from app.auth import require_api_key
+from app.models import LEGACY_TENANT_ID
 
 
 def make_request(path="/api/v1/overview", method="GET"):
@@ -35,12 +36,54 @@ class ApiKeyAuthTests(unittest.TestCase):
     def setUp(self):
         self.db = MagicMock()
         self.db.scalar.return_value = None
+        self.db.info = {}
 
     def test_valid_legacy_admin_key_is_accepted(self):
         with patch("app.auth.get_settings", return_value=self.settings(["A" * 40])):
             principal = require_api_key(make_request(), "A" * 40, self.db)
         self.assertEqual(principal.role, "admin")
         self.assertEqual(principal.credential_source, "environment")
+        self.assertEqual(principal.tenant_id, LEGACY_TENANT_ID)
+        self.assertEqual(self.db.info["tenant_id"], LEGACY_TENANT_ID)
+
+
+    def test_managed_credential_binds_its_stored_tenant(self):
+        tenant_id = "00000000-0000-4000-8000-000000000102"
+        key = "M" * 48
+        credential = SimpleNamespace(
+            id="managed-tenant-b",
+            key_hash=__import__("hashlib").sha256(key.encode("utf-8")).hexdigest(),
+            role="analyst",
+            tenant_id=tenant_id,
+            expires_at=None,
+            revoked_at=None,
+        )
+        self.db.scalar.return_value = credential
+
+        with patch("app.auth.get_settings", return_value=self.settings()):
+            principal = require_api_key(make_request(), key, self.db)
+
+        self.assertEqual(principal.tenant_id, tenant_id)
+        self.assertEqual(self.db.info["tenant_id"], tenant_id)
+        self.db.expunge.assert_called_once_with(credential)
+
+    def test_managed_credential_without_tenant_is_rejected(self):
+        key = "M" * 48
+        credential = SimpleNamespace(
+            id="managed-without-tenant",
+            key_hash=__import__("hashlib").sha256(key.encode("utf-8")).hexdigest(),
+            role="analyst",
+            tenant_id=None,
+            expires_at=None,
+            revoked_at=None,
+        )
+        self.db.scalar.return_value = credential
+
+        with patch("app.auth.get_settings", return_value=self.settings()):
+            with self.assertRaises(HTTPException) as raised:
+                require_api_key(make_request(), key, self.db)
+
+        self.assertEqual(raised.exception.status_code, 401)
 
     def test_invalid_key_is_rejected(self):
         with patch("app.auth.get_settings", return_value=self.settings(["A" * 40])):
