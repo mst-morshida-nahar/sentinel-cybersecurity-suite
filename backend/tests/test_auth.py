@@ -68,7 +68,6 @@ class ApiKeyAuthTests(unittest.TestCase):
         self.assertEqual(self.db.info["tenant_id"], tenant_id)
         self.db.expunge.assert_called_once_with(credential)
 
-
     def test_managed_credential_for_suspended_tenant_is_rejected(self):
         tenant_id = "00000000-0000-4000-8000-000000000103"
         key = "S" * 48
