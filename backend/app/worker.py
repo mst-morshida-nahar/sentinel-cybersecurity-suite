@@ -408,23 +408,6 @@ async def process_job(
 WORKER_TICK_LOCK_KEY = 0x53454E54494E454C
 
 
-def _rotated_tenant_ids(
-    tenant_ids: list[str],
-    *,
-    minute_bucket: int | None = None,
-) -> list[str]:
-    """Rotate the first tenant by minute so one busy workspace cannot starve others."""
-    if not tenant_ids:
-        return []
-    bucket = (
-        int(datetime.now(UTC).timestamp() // 60)
-        if minute_bucket is None
-        else minute_bucket
-    )
-    offset = bucket % len(tenant_ids)
-    return tenant_ids[offset:] + tenant_ids[:offset]
-
-
 @contextlib.contextmanager
 def _worker_tick_single_flight():
     """Hold a PostgreSQL session lock for the complete scheduled tick."""
