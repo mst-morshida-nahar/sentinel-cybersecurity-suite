@@ -16,9 +16,10 @@ os.environ["SENTINEL_CORS_ORIGINS"] = "http://localhost:5173"
 from fastapi.testclient import TestClient
 
 from app.auth import PUBLIC_API_ROUTES, ROUTE_PERMISSIONS, require_api_key
+from app import main as main_module
 from app.database import SessionLocal
 from app.main import _persist_assessment, app, settings
-from app.models import ApiCredential, Assessment, AssessmentJob, RemediationTask
+from app.models import ApiCredential, Assessment, AssessmentJob, LEGACY_TENANT_ID, RemediationTask
 
 API_HEADERS = {"X-API-Key": "S" * 40}
 
@@ -107,7 +108,15 @@ def test_api_rejects_oversized_body_before_json_validation(client):
     assert "configured API size limit" in response.json()["detail"]
 
 
-def test_honeypot_probe_is_audited_without_query_string_or_secret(client):
+def test_honeypot_probe_is_audited_without_query_string_or_secret(client, monkeypatch):
+    original_set_tenant_context = main_module.set_tenant_context
+    bound_tenants = []
+
+    def recording_tenant_context(db, tenant_id):
+        bound_tenants.append(tenant_id)
+        return original_set_tenant_context(db, tenant_id)
+
+    monkeypatch.setattr(main_module, "set_tenant_context", recording_tenant_context)
     response = client.get("/.env?token=never-store-this-query-secret")
     assert response.status_code == 404
 
@@ -122,6 +131,7 @@ def test_honeypot_probe_is_audited_without_query_string_or_secret(client):
     assert event["details"]["path"] == "/.env"
     assert event["severity"] == "high"
     assert "never-store-this-query-secret" not in str(event)
+    assert LEGACY_TENANT_ID in bound_tenants
 
 
 def test_protected_config_returns_security_features(client):
