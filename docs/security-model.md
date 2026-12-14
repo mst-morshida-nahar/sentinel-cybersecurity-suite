@@ -21,11 +21,11 @@ SENTINEL assesses only systems owned by the operator or explicitly authorized in
 
 ## Known limitations
 
-- API-key authentication is a single shared operator credential.
+- Static environment API keys remain limited to the reserved legacy tenant; database-managed credentials carry a tenant ID and preserve tenant identity through the request.
 - Audit hash chaining is tamper-evident, not immutable against a privileged database operator.
 - Secret pattern coverage is intentionally limited.
 - Control mapping is not regulatory certification or audit evidence.
-- Multi-tenant isolation, OIDC/SSO, RBAC, distributed request quotas, per-job disposable sandbox isolation, external audit checkpoints, managed secrets and a complete observability stack are not implemented. A durable PostgreSQL-backed assessment queue and separate resource-bounded worker service are implemented.
+- Human OIDC/SSO and MFA are not implemented. Service-credential tenant isolation is enforced through immutable API principals, session-level ORM criteria/write guards, transaction-local PostgreSQL context, tenant-scoped background worker sessions, composite foreign keys and the new forced-RLS migration. The hosted database still requires a reviewed owner-applied migration. Per-job disposable sandbox isolation, external audit checkpoints, dedicated secret-manager integration and a complete observability stack remain future work. A durable PostgreSQL-backed assessment queue and separate resource-bounded worker service are implemented.
 - Production egress firewall/proxy, restore drills and independent penetration testing are deployment requirements, not certified by local tests.
 
 ## Responsible operation
