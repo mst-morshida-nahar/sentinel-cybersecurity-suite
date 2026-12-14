@@ -14,7 +14,10 @@ DECLARE
         'assessments',
         'assessment_jobs',
         'remediation_tasks',
-        'audit_events'
+        'audit_events',
+        'tenant_memberships',
+        'company_profiles',
+        'company_domain_challenges'
     ];
 BEGIN
     FOREACH app_table IN ARRAY app_tables LOOP
