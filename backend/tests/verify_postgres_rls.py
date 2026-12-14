@@ -8,8 +8,12 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
+
+from app.database import set_tenant_context
+from app.models import Asset
 
 from app.config import get_settings
 
@@ -140,6 +144,36 @@ def main() -> None:
                     ),
                     {"id": asset_id, "tenant_id": tenant_id, "hostname": hostname},
                 )
+
+        # Prove the application session hook binds tenant context for every
+        # PostgreSQL transaction, including one opened after commit on a pooled
+        # connection. These ORM operations are also explicitly tenant-filtered.
+        with Session(engine) as db:
+            set_tenant_context(db, tenant_a)
+            current_tenant = db.scalar(
+                text("SELECT current_setting('app.current_tenant', true)")
+            )
+            _check(current_tenant == tenant_a, "First transaction lacks tenant context.")
+
+            visible_assets = db.scalars(
+                select(Asset).where(Asset.id.in_([asset_a, asset_b]))
+            ).all()
+            _check(
+                [asset.id for asset in visible_assets] == [asset_a],
+                "SQLAlchemy ORM criteria exposed another tenant's asset.",
+            )
+            db.commit()
+
+            # PostgreSQL resets transaction-local settings at commit. The
+            # Session after_begin hook must restore it on the next transaction.
+            current_tenant = db.scalar(
+                text("SELECT current_setting('app.current_tenant', true)")
+            )
+            _check(
+                current_tenant == tenant_a,
+                "Tenant context was not restored after a transaction boundary.",
+            )
+            db.rollback()
 
         # Create a restricted probe role. FORCE RLS applies to table owners,
         # and SET ROLE ensures the test never relies on the CI superuser bypass.
