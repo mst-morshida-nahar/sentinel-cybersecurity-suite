@@ -40,8 +40,8 @@ def _event_payload(event: AuditEvent, previous_hash: str) -> bytes:
 
 
 def _resolve_tenant_id(db: Session, tenant_id: str | None) -> str:
-    resolved = tenant_id if tenant_id is not None else (
-        db.info.get("tenant_id") or LEGACY_TENANT_ID
+    resolved = (
+        tenant_id if tenant_id is not None else (db.info.get("tenant_id") or LEGACY_TENANT_ID)
     )
     if not isinstance(resolved, str) or not resolved.strip():
         raise ValueError("tenant_id is required for audit events.")
