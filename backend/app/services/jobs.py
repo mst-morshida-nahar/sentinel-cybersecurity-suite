@@ -47,6 +47,7 @@ def enqueue_assessment_job(
 
     available_at = _now(scheduled_for)
     item = AssessmentJob(
+        tenant_id=asset.tenant_id,
         asset_id=asset.id,
         target=asset.hostname,
         status="queued",
