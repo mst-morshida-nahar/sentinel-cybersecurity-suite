@@ -22,6 +22,9 @@ _OPERATIONAL_TABLES = (
     "assessment_jobs",
     "remediation_tasks",
     "audit_events",
+    "tenant_memberships",
+    "company_profiles",
+    "company_domain_challenges",
 )
 
 
