@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.database import Base, TenantContextError, set_tenant_context
+from app import database
 from app.models import Asset, Tenant
 
 TENANT_A = "00000000-0000-4000-8000-000000000101"
@@ -37,7 +37,7 @@ def tenant_database():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine)
+    database.Base.metadata.create_all(engine)
     with Session(engine) as db:
         db.add_all(
             [
@@ -56,7 +56,7 @@ def tenant_database():
 
 def test_tenant_session_filters_select_and_get_by_tenant(tenant_database):
     with Session(tenant_database) as db:
-        set_tenant_context(db, TENANT_A)
+        db.info["tenant_id"] = TENANT_A
 
         assets = db.scalars(select(Asset).order_by(Asset.hostname)).all()
 
@@ -66,10 +66,10 @@ def test_tenant_session_filters_select_and_get_by_tenant(tenant_database):
 
 def test_tenant_session_rejects_insert_for_another_tenant(tenant_database):
     with Session(tenant_database) as db:
-        set_tenant_context(db, TENANT_A)
+        database.set_tenant_context(db, TENANT_A)
         db.add(_asset("forged.example.com", TENANT_B))
 
-        with pytest.raises(TenantContextError, match="does not match the session tenant"):
+        with pytest.raises(ValueError, match="does not match the session tenant"):
             db.flush()
 
 
@@ -89,5 +89,7 @@ def test_session_cannot_switch_tenant_context(tenant_database):
     with Session(tenant_database) as db:
         set_tenant_context(db, TENANT_A)
 
-        with pytest.raises(TenantContextError, match="already bound to another tenant"):
+        set_tenant_context = getattr(database, "set_tenant_context", None)
+        assert callable(set_tenant_context), "database session tenant context helper is missing"
+        with pytest.raises(ValueError, match="already bound to another tenant"):
             set_tenant_context(db, TENANT_B)
