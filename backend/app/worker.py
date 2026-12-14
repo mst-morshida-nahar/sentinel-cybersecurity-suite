@@ -9,8 +9,8 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import SessionLocal, engine
-from app.models import AssessmentJob, Asset
+from app.database import SessionLocal, engine, set_tenant_context
+from app.models import AssessmentJob, Asset, LEGACY_TENANT_ID, Tenant
 from app.services.assessment_store import add_assessment_result
 from app.services.audit import record_audit_event
 from app.services.jobs import (
@@ -35,6 +35,35 @@ class PermanentJobError(Exception):
 
 def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _active_tenant_ids() -> list[str]:
+    """Read tenant scheduling scope from the trusted registry, never from a job payload."""
+    with SessionLocal() as db:
+        return list(
+            db.scalars(
+                select(Tenant.id)
+                .where(Tenant.status == "active")
+                .order_by(Tenant.id)
+            ).all()
+        )
+
+
+def _rotated_tenant_ids(
+    tenant_ids: list[str],
+    *,
+    minute_bucket: int | None = None,
+) -> list[str]:
+    """Rotate the first tenant by minute so one busy workspace cannot starve others."""
+    if not tenant_ids:
+        return []
+    bucket = (
+        int(datetime.now(UTC).timestamp() // 60)
+        if minute_bucket is None
+        else minute_bucket
+    )
+    offset = bucket % len(tenant_ids)
+    return tenant_ids[offset:] + tenant_ids[:offset]
 
 
 def validate_job_asset(
@@ -152,8 +181,9 @@ def _record_job_event(db: Session, event_type: str, job: AssessmentJob, result: 
     )
 
 
-def _claim_job(worker_id: str) -> str | None:
+def _claim_job(worker_id: str, tenant_id: str = LEGACY_TENANT_ID) -> str | None:
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         item = claim_next_job(db, worker_id, lease_seconds=LEASE_SECONDS)
         if item is None:
             db.commit()
@@ -172,16 +202,27 @@ def _claim_job(worker_id: str) -> str | None:
         return job_id
 
 
-def _finish_cancel(job_id: str, worker_id: str) -> None:
+def _finish_cancel(
+    job_id: str,
+    worker_id: str,
+    tenant_id: str = LEGACY_TENANT_ID,
+) -> None:
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         job = db.scalar(select(AssessmentJob).where(AssessmentJob.id == job_id))
         if job and finish_cancelled_job(db, job_id, worker_id):
             _record_job_event(db, "assessment.job.cancelled", job)
             db.commit()
 
 
-def _fail_permanently(job_id: str, worker_id: str, summary: str) -> None:
+def _fail_permanently(
+    job_id: str,
+    worker_id: str,
+    summary: str,
+    tenant_id: str = LEGACY_TENANT_ID,
+) -> None:
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         item = fail_job_permanently(db, job_id, worker_id, summary)
         if item is not None:
             event_type = (
@@ -194,11 +235,17 @@ def _fail_permanently(job_id: str, worker_id: str, summary: str) -> None:
             db.commit()
 
 
-def _fail_retryably(job_id: str, worker_id: str, exception_type: str) -> None:
+def _fail_retryably(
+    job_id: str,
+    worker_id: str,
+    exception_type: str,
+    tenant_id: str = LEGACY_TENANT_ID,
+) -> None:
     # Store only a stable exception class and generic summary, never a raw trace,
     # URL, request header, secret or exception message.
     summary = f"{exception_type}: assessment execution failed"
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         item = fail_job_attempt(db, job_id, worker_id, summary)
         if item is not None:
             event_type = (
@@ -216,8 +263,10 @@ async def _observe_worker_lease(
     job_id: str,
     worker_id: str,
     last_heartbeat: float,
+    tenant_id: str = LEGACY_TENANT_ID,
 ) -> tuple[str, float]:
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         job = db.scalar(select(AssessmentJob).where(AssessmentJob.id == job_id))
         if job is None or job.worker_id != worker_id or job.lease_expires_at is None:
             return "lost", last_heartbeat
@@ -247,6 +296,7 @@ async def _assess_with_lease(
     context: dict,
     allowed_domains: list[str],
     timeout: float,
+    tenant_id: str = LEGACY_TENANT_ID,
 ) -> dict | None:
     assessment_task = asyncio.create_task(
         assess_domain(
@@ -262,7 +312,12 @@ async def _assess_with_lease(
             await asyncio.wait({assessment_task}, timeout=1.0)
             if assessment_task.done():
                 break
-            state, last_heartbeat = await _observe_worker_lease(job_id, worker_id, last_heartbeat)
+            state, last_heartbeat = await _observe_worker_lease(
+                job_id,
+                worker_id,
+                last_heartbeat,
+                tenant_id,
+            )
             if state in ("cancelled", "lost"):
                 assessment_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -276,9 +331,16 @@ async def _assess_with_lease(
         raise
 
 
-def _persist_success(job_id: str, worker_id: str, asset: Asset, result: dict) -> bool:
+def _persist_success(
+    job_id: str,
+    worker_id: str,
+    asset: Asset,
+    result: dict,
+    tenant_id: str = LEGACY_TENANT_ID,
+) -> bool:
     settings = get_settings()
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         saved = persist_job_result(
             db,
             job_id,
@@ -294,9 +356,14 @@ def _persist_success(job_id: str, worker_id: str, asset: Asset, result: dict) ->
         return saved
 
 
-async def process_job(job_id: str, worker_id: str) -> None:
+async def process_job(
+    job_id: str,
+    worker_id: str,
+    tenant_id: str = LEGACY_TENANT_ID,
+) -> None:
     settings = get_settings()
     with SessionLocal() as db:
+        set_tenant_context(db, tenant_id)
         job = db.get(AssessmentJob, job_id)
         if job is None or job.worker_id != worker_id or job.status != "running":
             return
@@ -304,7 +371,7 @@ async def process_job(job_id: str, worker_id: str) -> None:
             asset = validate_job_asset(db, job, settings.allowed_domain_list)
         except PermanentJobError as exc:
             db.rollback()
-            _fail_permanently(job_id, worker_id, str(exc))
+            _fail_permanently(job_id, worker_id, str(exc), tenant_id)
             return
         target = job.target
         context = {
@@ -322,13 +389,14 @@ async def process_job(job_id: str, worker_id: str) -> None:
             context,
             settings.allowed_domain_list,
             settings.request_timeout_seconds,
+            tenant_id,
         )
         if result is None:
             return
         try:
-            saved = _persist_success(job_id, worker_id, asset, result)
+            saved = _persist_success(job_id, worker_id, asset, result, tenant_id)
         except PermanentJobError as exc:
-            _fail_permanently(job_id, worker_id, str(exc))
+            _fail_permanently(job_id, worker_id, str(exc), tenant_id)
             return
         if not saved:
             LOGGER.warning(
@@ -337,15 +405,32 @@ async def process_job(job_id: str, worker_id: str) -> None:
     except asyncio.CancelledError:
         raise
     except (PermanentJobError, ScopeViolation, ValueError) as exc:
-        _fail_permanently(job_id, worker_id, type(exc).__name__)
+        _fail_permanently(job_id, worker_id, type(exc).__name__, tenant_id)
     except Exception as exc:
-        _fail_retryably(job_id, worker_id, type(exc).__name__)
+        _fail_retryably(job_id, worker_id, type(exc).__name__, tenant_id)
         LOGGER.warning(
             "Assessment job attempt failed: job_id=%s; error_type=%s", job_id, type(exc).__name__
         )
 
 
 WORKER_TICK_LOCK_KEY = 0x53454E54494E454C
+
+
+def _rotated_tenant_ids(
+    tenant_ids: list[str],
+    *,
+    minute_bucket: int | None = None,
+) -> list[str]:
+    """Rotate the first tenant by minute so one busy workspace cannot starve others."""
+    if not tenant_ids:
+        return []
+    bucket = (
+        int(datetime.now(UTC).timestamp() // 60)
+        if minute_bucket is None
+        else minute_bucket
+    )
+    offset = bucket % len(tenant_ids)
+    return tenant_ids[offset:] + tenant_ids[:offset]
 
 
 @contextlib.contextmanager
@@ -380,27 +465,33 @@ def _worker_tick_single_flight():
 
 
 async def process_one_job() -> str | None:
-    """Claim and process one queued job only when no scheduled tick is active."""
+    """Claim and process one tenant-scoped job under the scheduled single-flight lock."""
     with _worker_tick_single_flight() as acquired:
         if not acquired:
             return None
         worker_id = uuid4().hex
-        job_id = _claim_job(worker_id)
-        if job_id is None:
-            return None
-        await process_job(job_id, worker_id)
-        return job_id
+        for tenant_id in _rotated_tenant_ids(_active_tenant_ids()):
+            job_id = _claim_job(worker_id, tenant_id)
+            if job_id is None:
+                continue
+            await process_job(job_id, worker_id, tenant_id)
+            return job_id
+        return None
 
 
 async def run_worker() -> None:
     worker_id = uuid4().hex
     LOGGER.info("SENTINEL assessment worker started: worker_id=%s", worker_id)
     while True:
-        job_id = _claim_job(worker_id)
-        if job_id is None:
+        processed = False
+        for tenant_id in _rotated_tenant_ids(_active_tenant_ids()):
+            job_id = _claim_job(worker_id, tenant_id)
+            if job_id is None:
+                continue
+            processed = True
+            await process_job(job_id, worker_id, tenant_id)
+        if not processed:
             await asyncio.sleep(POLL_SECONDS)
-            continue
-        await process_job(job_id, worker_id)
 
 
 def main() -> None:
