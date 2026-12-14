@@ -9,8 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.database import get_db
-from app.models import ApiCredential
+from app.database import get_db, set_tenant_context
+from app.models import LEGACY_TENANT_ID, ApiCredential
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class ApiPrincipal:
     credential_id: str
     role: str
     credential_source: str
+    tenant_id: str
 
 
 # Public API surface is intentionally tiny. These routes must remain
@@ -178,7 +179,12 @@ def require_api_key(
     if matches:
         # Configuration validation prevents duplicate key material and IDs.
         credential_id, role, source = matches[0]
-        principal = ApiPrincipal(credential_id=credential_id, role=role, credential_source=source)
+        principal = ApiPrincipal(
+            credential_id=credential_id,
+            role=role,
+            credential_source=source,
+            tenant_id=LEGACY_TENANT_ID,
+        )
     elif supplied:
         # This verifier is for a uniformly random 48-byte bearer token, not a user
         # password. Its 384 bits of entropy make a fast digest suitable for indexed
@@ -190,13 +196,27 @@ def require_api_key(
         if managed is not None and hmac.compare_digest(managed.key_hash, digest):
             now = datetime.now(UTC)
             expires = _as_utc(managed.expires_at) if managed.expires_at is not None else None
-            if managed.revoked_at is None and (expires is None or expires > now):
+            managed_tenant_id = getattr(managed, "tenant_id", None)
+            if (
+                managed.revoked_at is None
+                and (expires is None or expires > now)
+                and isinstance(managed_tenant_id, str)
+                and managed_tenant_id.strip()
+            ):
+                credential_id = managed.id
+                role = managed.role
+                tenant_id = managed_tenant_id
                 managed.last_used_at = now
                 db.commit()
+                # The credential row was loaded before tenant context existed.
+                # Detach it so the authenticated session cannot reuse it from
+                # the identity map without tenant-aware query criteria.
+                db.expunge(managed)
                 principal = ApiPrincipal(
-                    credential_id=managed.id,
-                    role=managed.role,
+                    credential_id=credential_id,
+                    role=role,
                     credential_source="database",
+                    tenant_id=tenant_id,
                 )
 
     if principal is None:
@@ -206,5 +226,6 @@ def require_api_key(
         )
 
     _authorize_role(principal.role, request)
+    set_tenant_context(db, principal.tenant_id)
     request.state.api_principal = principal
     return principal
