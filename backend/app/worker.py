@@ -41,11 +41,7 @@ def _active_tenant_ids() -> list[str]:
     """Read tenant scheduling scope from the trusted registry, never from a job payload."""
     with SessionLocal() as db:
         return list(
-            db.scalars(
-                select(Tenant.id)
-                .where(Tenant.status == "active")
-                .order_by(Tenant.id)
-            ).all()
+            db.scalars(select(Tenant.id).where(Tenant.status == "active").order_by(Tenant.id)).all()
         )
 
 
@@ -57,11 +53,7 @@ def _rotated_tenant_ids(
     """Rotate the first tenant by minute so one busy workspace cannot starve others."""
     if not tenant_ids:
         return []
-    bucket = (
-        int(datetime.now(UTC).timestamp() // 60)
-        if minute_bucket is None
-        else minute_bucket
-    )
+    bucket = int(datetime.now(UTC).timestamp() // 60) if minute_bucket is None else minute_bucket
     offset = bucket % len(tenant_ids)
     return tenant_ids[offset:] + tenant_ids[:offset]
 
