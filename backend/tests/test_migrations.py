@@ -101,7 +101,7 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertIsNone(audit[1])
             self.assertEqual(audit[2], 1)
             revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-            self.assertEqual(revision[0], "0006_auth_identity_uuids")
+            self.assertEqual(revision[0], "0007_tenant_rls_enforcement")
             connection.close()
 
 
@@ -271,7 +271,7 @@ class TenantRegistryMigrationTests(unittest.TestCase):
                 0,
             )
             revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()
-            self.assertEqual(revision[0], "0006_auth_identity_uuids")
+            self.assertEqual(revision[0], "0007_tenant_rls_enforcement")
             connection.close()
 
     def test_tenant_scoped_hostname_and_idempotency_constraints_prevent_cross_tenant_links(self):
