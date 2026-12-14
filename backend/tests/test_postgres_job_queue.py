@@ -151,7 +151,8 @@ def test_postgres_worker_tick_allows_only_one_concurrent_executor(monkeypatch):
             claimed.append(worker_id)
             return f"job-{worker_id}"
 
-        async def process_one(job_id: str, worker_id: str) -> None:
+        async def process_one(job_id: str, worker_id: str, tenant_id: str) -> None:
+            assert tenant_id == LEGACY_TENANT_ID
             await asyncio.sleep(0.15)
 
         monkeypatch.setattr(worker, "_claim_job", claim_one)
