@@ -19,7 +19,14 @@ from app.auth import PUBLIC_API_ROUTES, ROUTE_PERMISSIONS, require_api_key
 from app import main as main_module
 from app.database import SessionLocal
 from app.main import _persist_assessment, app, settings
-from app.models import ApiCredential, Assessment, AssessmentJob, LEGACY_TENANT_ID, RemediationTask, Tenant
+from app.models import (
+    ApiCredential,
+    Assessment,
+    AssessmentJob,
+    LEGACY_TENANT_ID,
+    RemediationTask,
+    Tenant,
+)
 
 API_HEADERS = {"X-API-Key": "S" * 40}
 
@@ -611,9 +618,7 @@ def test_managed_admin_creates_credentials_inside_its_tenant(client):
     assert credential_id in ids
     assert "tenant-b-admin" in ids
     with SessionLocal() as db:
-        stored_tenants = {
-            db.get(ApiCredential, item["id"]).tenant_id for item in listed.json()
-        }
+        stored_tenants = {db.get(ApiCredential, item["id"]).tenant_id for item in listed.json()}
     assert stored_tenants == {tenant_id}
 
 def test_tenant_api_cannot_read_or_mutate_another_workspace_assets(client):
