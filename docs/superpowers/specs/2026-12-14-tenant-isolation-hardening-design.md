@@ -24,7 +24,7 @@ Enforce tenant boundaries consistently in SENTINEL's service-credential API, SQL
 4. Reapply transaction-local app.current_tenant after every PostgreSQL transaction begins.
 5. Make audit entries inherit the active tenant unless trusted internal code supplies an explicit tenant.
 6. Process queued jobs under the tenant resolved from the trusted registry.
-7. Enable and FORCE RLS on assets, assessments, assessment_jobs, remediation_tasks and audit_events, removing old permissive policies.
+7. Enable and FORCE RLS on assets, assessments, assessment_jobs, remediation_tasks, audit_events, tenant_memberships, company_profiles and company_domain_challenges, removing old permissive policies.
 8. Preserve existing legacy rows by mapping environment-configured static keys to LEGACY_TENANT_ID.
 
 ## Non-goals
