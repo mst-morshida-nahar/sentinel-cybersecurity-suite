@@ -68,10 +68,15 @@ jobs:
         run: ruff format --check app tests alembic
       - name: Ruff lint
         run: ruff check app tests alembic
-      - name: Validate PostgreSQL migration upgrade and downgrade
+      - name: Validate PostgreSQL migrations and forced tenant RLS
         env:
           SENTINEL_DATABASE_URL: postgresql+psycopg://sentinel:ci-only-postgres-password@localhost:5432/sentinel_test
-        run: alembic upgrade head && alembic downgrade -1 && alembic upgrade head
+        run: |
+          alembic upgrade head
+          python tests/verify_postgres_rls.py
+          alembic downgrade -1
+          alembic upgrade head
+          python tests/verify_postgres_rls.py
 
   frontend:
     name: Frontend security and build
