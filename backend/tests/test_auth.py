@@ -35,7 +35,7 @@ class ApiKeyAuthTests(unittest.TestCase):
 
     def setUp(self):
         self.db = MagicMock()
-        self.db.scalar.return_value = None
+        self.db.scalar.return_value = SimpleNamespace(id=LEGACY_TENANT_ID, status="active")
         self.db.info = {}
         self.db.identity_map = {}
 
@@ -58,7 +58,7 @@ class ApiKeyAuthTests(unittest.TestCase):
             expires_at=None,
             revoked_at=None,
         )
-        self.db.scalar.return_value = credential
+        self.db.scalar.side_effect = [credential, SimpleNamespace(id=tenant_id, status="active")]
 
         with patch("app.auth.get_settings", return_value=self.settings()):
             principal = require_api_key(make_request(), key, self.db)
@@ -66,6 +66,56 @@ class ApiKeyAuthTests(unittest.TestCase):
         self.assertEqual(principal.tenant_id, tenant_id)
         self.assertEqual(self.db.info["tenant_id"], tenant_id)
         self.db.expunge.assert_called_once_with(credential)
+
+
+    def test_managed_credential_for_suspended_tenant_is_rejected(self):
+        tenant_id = "00000000-0000-4000-8000-000000000103"
+        key = "S" * 48
+        credential = SimpleNamespace(
+            id="managed-suspended-tenant",
+            key_hash=__import__("hashlib").sha256(key.encode("utf-8")).hexdigest(),
+            role="analyst",
+            tenant_id=tenant_id,
+            expires_at=None,
+            revoked_at=None,
+        )
+        self.db.scalar.side_effect = [credential, SimpleNamespace(id=tenant_id, status="suspended")]
+
+        with patch("app.auth.get_settings", return_value=self.settings()):
+            with self.assertRaises(HTTPException) as raised:
+                require_api_key(make_request(), key, self.db)
+
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertNotIn("tenant_id", self.db.info)
+
+    def test_managed_credential_for_missing_tenant_is_rejected(self):
+        tenant_id = "00000000-0000-4000-8000-000000000104"
+        key = "X" * 48
+        credential = SimpleNamespace(
+            id="managed-missing-tenant",
+            key_hash=__import__("hashlib").sha256(key.encode("utf-8")).hexdigest(),
+            role="analyst",
+            tenant_id=tenant_id,
+            expires_at=None,
+            revoked_at=None,
+        )
+        self.db.scalar.side_effect = [credential, None]
+
+        with patch("app.auth.get_settings", return_value=self.settings()):
+            with self.assertRaises(HTTPException) as raised:
+                require_api_key(make_request(), key, self.db)
+
+        self.assertEqual(raised.exception.status_code, 401)
+        self.assertNotIn("tenant_id", self.db.info)
+
+    def test_legacy_key_is_rejected_when_legacy_workspace_is_suspended(self):
+        self.db.scalar.return_value = SimpleNamespace(id=LEGACY_TENANT_ID, status="suspended")
+
+        with patch("app.auth.get_settings", return_value=self.settings(["L" * 40])):
+            with self.assertRaises(HTTPException) as raised:
+                require_api_key(make_request(), "L" * 40, self.db)
+
+        self.assertEqual(raised.exception.status_code, 401)
 
     def test_managed_credential_without_tenant_is_rejected(self):
         key = "M" * 48
@@ -98,6 +148,10 @@ class ApiKeyAuthTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 401)
 
     def test_rotation_accepts_old_and_new_keys_during_overlap(self):
+        self.db.scalar.side_effect = [
+            SimpleNamespace(id=LEGACY_TENANT_ID, status="active"),
+            SimpleNamespace(id=LEGACY_TENANT_ID, status="active"),
+        ]
         with patch("app.auth.get_settings", return_value=self.settings(["A" * 40, "B" * 40])):
             first = require_api_key(make_request(), "A" * 40, self.db)
             second = require_api_key(make_request(), "B" * 40, self.db)
