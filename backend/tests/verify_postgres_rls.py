@@ -150,14 +150,10 @@ def main() -> None:
         # connection. These ORM operations are also explicitly tenant-filtered.
         with Session(engine) as db:
             set_tenant_context(db, tenant_a)
-            current_tenant = db.scalar(
-                text("SELECT current_setting('app.current_tenant', true)")
-            )
+            current_tenant = db.scalar(text("SELECT current_setting('app.current_tenant', true)"))
             _check(current_tenant == tenant_a, "First transaction lacks tenant context.")
 
-            visible_assets = db.scalars(
-                select(Asset).where(Asset.id.in_([asset_a, asset_b]))
-            ).all()
+            visible_assets = db.scalars(select(Asset).where(Asset.id.in_([asset_a, asset_b]))).all()
             _check(
                 [asset.id for asset in visible_assets] == [asset_a],
                 "SQLAlchemy ORM criteria exposed another tenant's asset.",
@@ -191,9 +187,7 @@ def main() -> None:
                     "NOCREATEROLE NOINHERIT NOBYPASSRLS"
                 )
             )
-            connection.execute(
-                text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{PROBE_ROLE}"')
-            )
+            connection.execute(text(f'GRANT USAGE ON SCHEMA "{schema}" TO "{PROBE_ROLE}"'))
             connection.execute(
                 text(
                     f'GRANT SELECT, INSERT, UPDATE, DELETE ON "{schema}"."assets" '
@@ -290,7 +284,9 @@ def main() -> None:
                 text("DELETE FROM tenants WHERE id IN (:a, :b)"),
                 {"a": tenant_a, "b": tenant_b},
             )
-        print("PostgreSQL RLS verification passed: forced policies, tenant reads, updates, inserts and missing-context denial.")
+        print(
+            "PostgreSQL RLS verification passed: forced policies, tenant reads, updates, inserts and missing-context denial."
+        )
     finally:
         engine.dispose()
 
