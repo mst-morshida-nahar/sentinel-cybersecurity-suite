@@ -621,6 +621,8 @@ def test_managed_admin_creates_credentials_inside_its_tenant(client):
         stored_tenants = {db.get(ApiCredential, item["id"]).tenant_id for item in listed.json()}
     assert stored_tenants == {tenant_id}
 
+
+
 def test_tenant_api_cannot_read_or_mutate_another_workspace_assets(client):
     legacy_asset = client.post(
         "/api/v1/assets",
@@ -673,6 +675,8 @@ def test_tenant_api_cannot_read_or_mutate_another_workspace_assets(client):
     jobs = client.get("/api/v1/assessment-jobs", headers=tenant_headers)
     assert jobs.status_code == 200
     assert jobs.json() == []
+
+
 
 def test_managed_api_credential_is_hash_only_one_time_and_revocable(client):
     created = client.post(
