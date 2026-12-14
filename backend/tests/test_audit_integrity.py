@@ -44,6 +44,7 @@ class AuditIntegrityTests(unittest.TestCase):
             db.add(record_audit_event(db, event_type="tenant-a.event", subject="tenant-a"))
             db.commit()
 
+        with Session(self.engine) as db:
             db.add(
                 record_audit_event(
                     db,
@@ -54,6 +55,8 @@ class AuditIntegrityTests(unittest.TestCase):
             )
             db.commit()
 
+        with Session(self.engine) as db:
+            db.info["tenant_id"] = tenant_a
             inherited = db.query(AuditEvent).filter(AuditEvent.tenant_id == tenant_a).one()
             self.assertEqual(inherited.event_type, "tenant-a.event")
             self.assertEqual(inherited.tenant_id, tenant_a)
