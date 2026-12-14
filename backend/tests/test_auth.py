@@ -35,11 +35,12 @@ class ApiKeyAuthTests(unittest.TestCase):
 
     def setUp(self):
         self.db = MagicMock()
-        self.db.scalar.return_value = SimpleNamespace(id=LEGACY_TENANT_ID, status="active")
+        self.db.scalar.return_value = None
         self.db.info = {}
         self.db.identity_map = {}
 
     def test_valid_legacy_admin_key_is_accepted(self):
+        self.db.scalar.return_value = SimpleNamespace(id=LEGACY_TENANT_ID, status="active")
         with patch("app.auth.get_settings", return_value=self.settings(["A" * 40])):
             principal = require_api_key(make_request(), "A" * 40, self.db)
         self.assertEqual(principal.role, "admin")
@@ -166,6 +167,7 @@ class ApiKeyAuthTests(unittest.TestCase):
 
     def test_role_scoped_analyst_can_read_assets_but_cannot_write_assets(self):
         analyst = [{"id": "nightly-analyst", "key": "N" * 40, "role": "analyst"}]
+        self.db.scalar.return_value = SimpleNamespace(id=LEGACY_TENANT_ID, status="active")
         with patch("app.auth.get_settings", return_value=self.settings(roles=analyst)):
             principal = require_api_key(make_request("/api/v1/assets"), "N" * 40, self.db)
             with self.assertRaises(HTTPException) as raised:
