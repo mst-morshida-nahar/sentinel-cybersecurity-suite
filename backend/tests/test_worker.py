@@ -69,8 +69,9 @@ def test_worker_claims_only_jobs_from_the_selected_tenant(tmp_path, monkeypatch)
         db.commit()
         asset_a = make_asset(db, "a.worker.example.com", tenant_id=TENANT_A)
         asset_b = make_asset(db, "b.worker.example.com", tenant_id=TENANT_B)
-        job_a = enqueue_assessment_job(db, asset_a)
-        job_b = enqueue_assessment_job(db, asset_b)
+        scheduled_for = datetime.now(UTC) - timedelta(seconds=5)
+        job_a = enqueue_assessment_job(db, asset_a, scheduled_for=scheduled_for)
+        job_b = enqueue_assessment_job(db, asset_b, scheduled_for=scheduled_for)
         assert job_a.tenant_id == TENANT_A
         assert job_b.tenant_id == TENANT_B
         job_a_id = job_a.id
