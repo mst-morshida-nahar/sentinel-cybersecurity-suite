@@ -21,7 +21,15 @@ from starlette.background import BackgroundTask
 from app.auth import ROLE_PERMISSIONS, ApiPrincipal, require_api_key
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db, set_tenant_context
-from app.models import ApiCredential, Assessment, Asset, AuditEvent, LEGACY_TENANT_ID, RemediationTask, Tenant
+from app.models import (
+    ApiCredential,
+    Assessment,
+    Asset,
+    AuditEvent,
+    LEGACY_TENANT_ID,
+    RemediationTask,
+    Tenant,
+)
 from app.plans import get_public_plan_catalog
 from app.routes.jobs import router as assessment_jobs_router
 from app.schemas import (
