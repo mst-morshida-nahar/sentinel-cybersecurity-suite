@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -83,6 +83,15 @@ def test_tenant_session_rejects_mutating_foreign_identity_map_object(tenant_data
 
         with pytest.raises(ValueError, match="does not match the session tenant"):
             db.flush()
+
+
+def test_raw_parameterized_sql_remains_usable_in_tenant_session(tenant_database):
+    with Session(tenant_database) as db:
+        db.info["tenant_id"] = TENANT_A
+
+        result = db.execute(text("SELECT :value AS value"), {"value": 7})
+
+        assert result.scalar_one() == 7
 
 
 def test_session_cannot_switch_tenant_context(tenant_database):
