@@ -4,7 +4,7 @@ SENTINEL 0.3 is a defensive asset-governance and posture-operations baseline bui
 
 ## Current execution path
 
-1. Authenticate using the configured API key.
+1. Authenticate the service credential, resolve its trusted tenant ID, and bind the request session to that tenant.
 2. Normalize and authorize a DNS hostname.
 3. For registered assets, check active status and expiry-dated authorization.
 4. Resolve DNS and reject non-global addresses.
@@ -12,7 +12,7 @@ SENTINEL 0.3 is a defensive asset-governance and posture-operations baseline bui
 6. Read one bounded HTTPS response-header block; do not follow redirects or download the body.
 7. Inspect selected headers, TLS certificate lifecycle and DNS MX/SPF/DMARC posture.
 8. Normalize findings and apply explainable risk v2.
-9. Persist the assessment and audit event.
+9. Persist the assessment and tenant-scoped audit event under the same authenticated tenant.
 10. Create remediation tasks from actual stored findings.
 
 ## API request resource guard
@@ -39,6 +39,10 @@ The browser console uses relative `/api` URLs. During development, Vite proxies 
 
 The API retains an explicit CORS allowlist for separate authorized integrations. `Idempotency-Key` is included in the allowed request headers so browser clients can submit idempotent assessment-job requests when they use a cross-origin integration.
 
-## Current boundary
+## Tenant and database boundary
 
-The current release is a single-workspace engineering baseline. It does not include multi-user identity, RBAC, multi-tenant isolation, distributed rate limits, external immutable audit storage, a destination-enforcing egress gateway, metrics/tracing or independent penetration-testing evidence.
+Service credentials carry one immutable tenant ID. SQLAlchemy applies tenant criteria to tenant-owned ORM queries and rejects cross-tenant writes; transaction begin sets the PostgreSQL app.current_tenant GUC locally for that transaction. The background worker enumerates active tenants from the trusted registry and performs every claim, heartbeat, cancel, failure and result operation in the matching tenant-bound session.
+
+Alembic revision 0007_tenant_rls_enforcement enables and forces RLS on assets, assessments, assessment_jobs, remediation_tasks and audit_events. Old policies are removed before a fail-closed policy is created. api_credentials is kept outside RLS because hashed-key lookup precedes tenant resolution; access to that table remains limited to the private backend database role and becomes ORM-scoped after authentication. The live database must receive the owner-applied migration before this database enforcement layer is active there.
+
+Human OIDC/SSO, MFA and browser sessions remain out of scope. Independent immutable audit storage, a destination-enforcing egress gateway, metrics/tracing and independent penetration-testing evidence are not yet provided.
