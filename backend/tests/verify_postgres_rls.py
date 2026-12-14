@@ -23,6 +23,9 @@ OPERATIONAL_TABLES = (
     "assessment_jobs",
     "remediation_tasks",
     "audit_events",
+    "tenant_memberships",
+    "company_profiles",
+    "company_domain_challenges",
 )
 PROBE_ROLE = "sentinel_rls_ci_probe"
 
@@ -285,7 +288,7 @@ def main() -> None:
                 {"a": tenant_a, "b": tenant_b},
             )
         print(
-            "PostgreSQL RLS verification passed: forced policies, tenant reads, updates, inserts and missing-context denial."
+            "PostgreSQL RLS verification passed: forced policies on all tenant data, tenant reads, updates, inserts and missing-context denial."
         )
     finally:
         engine.dispose()
