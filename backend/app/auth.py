@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import get_db, set_tenant_context
-from app.models import LEGACY_TENANT_ID, ApiCredential
+from app.models import LEGACY_TENANT_ID, ApiCredential, Tenant
 
 
 @dataclass(frozen=True)
@@ -226,6 +226,16 @@ def require_api_key(
         )
 
     _authorize_role(principal.role, request)
+
+    # Credentials are tenant-bound, but a suspended/deleted workspace must
+    # lose access immediately even if one of its API keys remains valid.
+    tenant = db.scalar(select(Tenant).where(Tenant.id == principal.tenant_id))
+    if tenant is None or tenant.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="The workspace for this API credential is unavailable.",
+        )
+
     set_tenant_context(db, principal.tenant_id)
     request.state.api_principal = principal
     return principal
