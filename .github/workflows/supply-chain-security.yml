@@ -2,7 +2,7 @@ name: Supply-chain Security
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/sentinel-*', 'fix/sentinel-*']
   pull_request:
     branches: [main, 'feat/sentinel-*', 'fix/sentinel-*']
   schedule:
