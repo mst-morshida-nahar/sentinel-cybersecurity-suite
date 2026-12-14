@@ -31,3 +31,11 @@ SENTINEL assesses only systems owned by the operator or explicitly authorized in
 ## Responsible operation
 
 Never add a third-party domain without written authorization. Keep production credentials outside source control. Review findings with the accountable asset owner before changing production configuration.
+
+
+## Tenant RLS trust boundary
+
+The PostgreSQL policy trusts the transaction-local app.current_tenant setting established by the trusted SENTINEL backend session. The sentinel_app login has no SUPERUSER, BYPASSRLS, role-creation or database-creation privileges, and FORCE ROW LEVEL SECURITY protects the eight tenant-owned data tables from accidental owner-level bypass.
+
+A PostgreSQL custom GUC is not a cryptographic identity claim: any process that obtains the sentinel_app database credential can set app.current_tenant to another tenant. Therefore this RLS design prevents missing-filter and application-query mistakes, but does not contain a compromise of the database credential or trusted backend runtime. Keep the database URL server-side in a secret manager, restrict which workloads can read it, rotate it after suspected exposure, and never grant direct database access to browsers or tenants. Cryptographically signed tenant context or separate per-tenant database roles require a later design and secret-provisioning review.
+
