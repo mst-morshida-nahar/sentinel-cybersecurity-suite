@@ -146,7 +146,8 @@ def test_postgres_worker_tick_allows_only_one_concurrent_executor(monkeypatch):
 
         claimed: list[str] = []
 
-        def claim_one(worker_id: str) -> str:
+        def claim_one(worker_id: str, tenant_id: str) -> str:
+            assert tenant_id == LEGACY_TENANT_ID
             claimed.append(worker_id)
             return f"job-{worker_id}"
 
