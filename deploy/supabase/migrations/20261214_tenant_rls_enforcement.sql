@@ -49,7 +49,14 @@ BEGIN
             app_table
         );
         EXECUTE format(
-            'CREATE POLICY sentinel_tenant_isolation ON %I.%I FOR ALL TO PUBLIC
+            'CREATE POLICY sentinel_tenant_access ON %I.%I AS PERMISSIVE FOR ALL TO PUBLIC
+             USING (tenant_id = NULLIF(current_setting(''app.current_tenant'', true), ''''))
+             WITH CHECK (tenant_id = NULLIF(current_setting(''app.current_tenant'', true), ''''))',
+            'sentinel',
+            app_table
+        );
+        EXECUTE format(
+            'CREATE POLICY sentinel_tenant_guard ON %I.%I AS RESTRICTIVE FOR ALL TO PUBLIC
              USING (tenant_id = NULLIF(current_setting(''app.current_tenant'', true), ''''))
              WITH CHECK (tenant_id = NULLIF(current_setting(''app.current_tenant'', true), ''''))',
             'sentinel',
