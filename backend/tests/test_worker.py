@@ -72,6 +72,7 @@ def test_worker_claims_only_jobs_from_the_selected_tenant(tmp_path, monkeypatch)
         scheduled_for = datetime.now(UTC) - timedelta(seconds=5)
         job_a = enqueue_assessment_job(db, asset_a, scheduled_for=scheduled_for)
         job_b = enqueue_assessment_job(db, asset_b, scheduled_for=scheduled_for)
+        db.commit()
         assert job_a.tenant_id == TENANT_A
         assert job_b.tenant_id == TENANT_B
         job_a_id = job_a.id
